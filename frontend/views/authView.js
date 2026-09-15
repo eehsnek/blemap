@@ -14,7 +14,15 @@ import {
   saveResetPrefill,
   readResetPrefill,
   clearResetPrefill,
+  setAuthHint,
+  takeAuthHint,
 } from "../lib/authSafety.js";
+import { apiFetch } from "../api.js";
+import {
+  matchLoginWorkspace,
+  AUTH_HINTS,
+  AUTH_MESSAGES,
+} from "../lib/authWorkspace.js";
 
 export function mount(container) {
   wireAuthUi(container || document.getElementById("auth-screen"));
@@ -127,6 +135,7 @@ export function showLoginForm() {
   const forms = document.getElementById("auth-forms");
   if (!forms) return;
   setTabsVisible(true);
+  msg("");
   forms.innerHTML = `
     <label class="steward-auth-label" for="signin-email">Email</label>
     <input id="signin-email" type="email" autocomplete="username" placeholder="Email" class="auth-field" />
@@ -137,6 +146,7 @@ export function showLoginForm() {
       <button type="button" id="forgot-password-btn" class="auth-link-btn">Forgot password?</button>
     </div>
     <button type="button" id="signin-btn" class="auth-btn auth-btn-login">Sign In</button>
+    <p class="auth-hint">Community workspace. Archive Stewards use the steward sign-in below.</p>
   `;
   wirePasswordToggles(forms);
   wireCapsLock(forms.querySelector("#signin-password"), forms.querySelector("#caps-hint"));
@@ -177,11 +187,39 @@ export function showLoginForm() {
     }
 
     const applied = await applySession(supabase, result.data);
+    if (applied.error) {
+      btn.disabled = false;
+      btn.textContent = "Sign In";
+      return msg(applied.error, true);
+    }
+
+    let me;
+    try {
+      me = await apiFetch("/me");
+    } catch {
+      await supabase.auth.signOut();
+      btn.disabled = false;
+      btn.textContent = "Sign In";
+      return msg("Could not verify this account. Try again.", true);
+    }
+
+    const match = matchLoginWorkspace({
+      intended: "community",
+      isAdmin: me?.isAdmin,
+    });
+    if (!match.ok) {
+      setAuthHint(match.hint);
+      await supabase.auth.signOut();
+      btn.disabled = false;
+      btn.textContent = "Sign In";
+      msg(match.message, true);
+      document.getElementById("to-steward-login")?.focus();
+      return;
+    }
+
     btn.disabled = false;
     btn.textContent = "Sign In";
-    if (applied.error) return msg(applied.error, true);
-
-    msg("Welcome back! Opening your workspace…");
+    msg("Welcome back! Opening the community workspace…");
     window.dispatchEvent(new CustomEvent("blemap:authenticated"));
   };
 
@@ -203,12 +241,19 @@ export function showLoginForm() {
   document.getElementById("to-steward-login")?.addEventListener("click", () => {
     window.location.hash = "#/steward-login";
   });
+
+  const hint = takeAuthHint();
+  if (hint === AUTH_HINTS.stewardOnCommunity) {
+    msg(AUTH_MESSAGES.stewardOnCommunity, true);
+    document.getElementById("to-steward-login")?.focus();
+  }
 }
 
 function showRegisterForm() {
   const forms = document.getElementById("auth-forms");
   if (!forms) return;
   setTabsVisible(true);
+  msg("");
   forms.innerHTML = `
     <label class="steward-auth-label" for="signup-email">Email</label>
     <input id="signup-email" type="email" autocomplete="username" placeholder="Email" class="auth-field" />

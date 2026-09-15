@@ -142,3 +142,23 @@ export function clearResetPrefill() {
     /* ignore */
   }
 }
+
+const AUTH_HINT_KEY = "blemap-auth-hint";
+
+export function setAuthHint(kind) {
+  try {
+    sessionStorage.setItem(AUTH_HINT_KEY, kind);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function takeAuthHint() {
+  try {
+    const value = sessionStorage.getItem(AUTH_HINT_KEY);
+    if (value) sessionStorage.removeItem(AUTH_HINT_KEY);
+    return value;
+  } catch {
+    return null;
+  }
+}

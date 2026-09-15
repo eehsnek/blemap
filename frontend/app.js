@@ -9,7 +9,6 @@ import {
   clearRoute,
   setPageTitle,
   isPublicAuthRoute,
-  isCommunityRoute,
 } from "./router.js";
 import * as authView from "./views/authView.js";
 import * as stewardAuthView from "./views/stewardAuthView.js";
@@ -18,7 +17,9 @@ import {
   captureRecoveryFromUrl,
   isPasswordRecoveryPending,
   clearPasswordRecovery,
+  setAuthHint,
 } from "./lib/authSafety.js";
+import { matchLoginWorkspace } from "./lib/authWorkspace.js";
 
 const bootScreen = document.getElementById("boot-screen");
 const authScreen = document.getElementById("auth-screen");
@@ -171,12 +172,6 @@ async function renderRoute(route) {
     return;
   }
 
-  // Stewards use an ops desk — not the community matrix / submit flows
-  if (isAdmin && isCommunityRoute(route.name)) {
-    navigate("admin");
-    return;
-  }
-
   setPageTitle(route.name);
   viewCleanup?.();
   viewCleanup = null;
@@ -252,6 +247,21 @@ async function requireSession() {
 
 let stopRealtimeFn = null;
 
+async function rejectWrongWorkspace(hint, { steward = false } = {}) {
+  setAuthHint(hint);
+  isAuthenticated = false;
+  isAdmin = false;
+  updateAdminBadge();
+  stopRealtime();
+  stopRealtimeFn = null;
+  try {
+    await supabase.auth.signOut();
+  } catch {
+    /* ignore */
+  }
+  exitToAuth({ steward });
+}
+
 async function enterAuthenticatedApp({
   forceHome = false,
   forceAdmin = false,
@@ -261,9 +271,21 @@ async function enterAuthenticatedApp({
     authView.syncAuthPanel("reset-password");
     return;
   }
-  isAuthenticated = true;
-  showAppOnly();
+
   await updateAuthStatus();
+
+  const intended = forceAdmin ? "steward" : forceHome ? "community" : null;
+  if (intended) {
+    const match = matchLoginWorkspace({ intended, isAdmin });
+    if (!match.ok) {
+      await rejectWrongWorkspace(match.hint, {
+        steward: intended === "steward",
+      });
+      return;
+    }
+  }
+
+  isAuthenticated = true;
   updateHealthBadge();
   stopRealtimeFn?.();
   stopRealtimeFn = startRealtime();
@@ -272,21 +294,26 @@ async function enterAuthenticatedApp({
   const stored = pendingReturnRoute;
   pendingReturnRoute = null;
 
-  if (isAdmin) {
+  if (forceAdmin || (isAdmin && stored?.name === "admin")) {
     const section =
-      hashRoute?.name === "admin" ? hashRoute.params?.section : undefined;
+      hashRoute?.name === "admin"
+        ? hashRoute.params?.section
+        : stored?.name === "admin"
+          ? stored.params?.section
+          : undefined;
     startAppRouter({
       name: "admin",
       params: section ? { section } : {},
     });
   } else if (forceHome) {
     startAppRouter({ name: "home", params: {} });
-  } else if (stored && stored.name !== "steward-login") {
+  } else if (stored && stored.name !== "steward-login" && stored.name !== "admin") {
     startAppRouter(stored);
   } else if (
     hashRoute &&
     !isPublicAuthRoute(hashRoute.name) &&
-    hashRoute.name !== "steward-login"
+    hashRoute.name !== "steward-login" &&
+    hashRoute.name !== "admin"
   ) {
     startAppRouter(hashRoute);
   } else {
@@ -301,6 +328,7 @@ function exitToAuth({ steward = false } = {}) {
   isAdmin = false;
   updateAdminBadge();
   authMounted = false;
+  stewardAuthMounted = false;
   stopRealtime();
   stopRealtimeFn = null;
   viewCleanup?.();
@@ -321,12 +349,13 @@ async function handleRouteChange(route) {
     const session = await requireSession();
     if (session) {
       await updateAuthStatus();
-      if (isAdmin) {
+      const match = matchLoginWorkspace({ intended: "steward", isAdmin });
+      if (match.ok) {
         await enterAuthenticatedApp({ forceAdmin: true });
         return;
       }
-      // Clear non-steward session so the desk login is exclusive
-      await supabase.auth.signOut();
+      await rejectWrongWorkspace(match.hint, { steward: true });
+      return;
     }
     showStewardAuthOnly();
     return;
@@ -346,6 +375,15 @@ async function handleRouteChange(route) {
     }
     const session = await requireSession();
     if (session && route.name !== "forgot-password") {
+      await updateAuthStatus();
+      const match = matchLoginWorkspace({
+        intended: "community",
+        isAdmin,
+      });
+      if (!match.ok) {
+        await rejectWrongWorkspace(match.hint);
+        return;
+      }
       await enterAuthenticatedApp({ forceHome: true });
       return;
     }
@@ -384,7 +422,7 @@ async function init() {
   const openSteward = initial.name === "steward-login";
   const recovery = isPasswordRecoveryPending() || initial.name === "reset-password";
 
-  supabase.auth.onAuthStateChange((event, session) => {
+  supabase.auth.onAuthStateChange((event) => {
     if (event === "PASSWORD_RECOVERY") {
       try {
         sessionStorage.setItem("blemap-password-recovery", "1");
@@ -395,19 +433,8 @@ async function init() {
       authView.syncAuthPanel("reset-password");
       return;
     }
-    if (session) {
-      if (isPasswordRecoveryPending()) return;
-      if (!isAuthenticated) {
-        const stewardIntent =
-          parseRoute().name === "steward-login" ||
-          document.getElementById("steward-auth-screen")?.style.display ===
-            "block";
-        void enterAuthenticatedApp({
-          forceHome: !stewardIntent,
-          forceAdmin: stewardIntent,
-        });
-      }
-    } else if (isAuthenticated) {
+    // Do not auto-enter on SIGNED_IN — login views check admin vs community first.
+    if (event === "SIGNED_OUT" && isAuthenticated) {
       const steward =
         parseRoute().name === "steward-login" ||
         parseRoute().name === "admin";
@@ -463,15 +490,24 @@ async function init() {
     showAuthOnly();
     authView.syncAuthPanel("reset-password");
   } else if (session) {
-    if (openSteward) {
-      await updateAuthStatus();
-      if (isAdmin) {
+    await updateAuthStatus();
+    if (openSteward || initial.name === "admin") {
+      const match = matchLoginWorkspace({ intended: "steward", isAdmin });
+      if (match.ok) {
         await enterAuthenticatedApp({ forceAdmin: true });
       } else {
-        showStewardAuthOnly();
+        await rejectWrongWorkspace(match.hint, { steward: openSteward });
       }
     } else {
-      await enterAuthenticatedApp({ forceHome: !window.location.hash });
+      const match = matchLoginWorkspace({
+        intended: "community",
+        isAdmin,
+      });
+      if (!match.ok) {
+        await rejectWrongWorkspace(match.hint);
+      } else {
+        await enterAuthenticatedApp({ forceHome: true });
+      }
     }
   }
 

@@ -10,7 +10,14 @@ import {
   applySession,
   resendConfirmation,
   saveResetPrefill,
+  setAuthHint,
+  takeAuthHint,
 } from "../lib/authSafety.js";
+import {
+  matchLoginWorkspace,
+  AUTH_HINTS,
+  AUTH_MESSAGES,
+} from "../lib/authWorkspace.js";
 
 /**
  * Dedicated Archive Steward login (no register).
@@ -50,11 +57,14 @@ export function mount(container) {
 
   async function finishStewardSession(email) {
     const me = await apiFetch("/me");
-    if (!me?.isAdmin) {
+    const match = matchLoginWorkspace({
+      intended: "steward",
+      isAdmin: me?.isAdmin,
+    });
+    if (!match.ok) {
+      setAuthHint(match.hint);
       await supabase.auth.signOut();
-      throw new Error(
-        "This account is not an Archive Steward. Ask an operator to grant the admin role in the database."
-      );
+      throw new Error(match.message);
     }
     msg("Steward verified. Opening the desk…");
     window.dispatchEvent(
@@ -78,6 +88,12 @@ export function mount(container) {
     `;
     wirePasswordToggles(forms);
     wireCapsLock(forms.querySelector("#steward-password"), forms.querySelector("#steward-caps-hint"));
+
+    const hint = takeAuthHint();
+    if (hint === AUTH_HINTS.communityOnSteward) {
+      msg(AUTH_MESSAGES.communityOnSteward, true);
+      container.querySelector("#steward-to-community")?.focus();
+    }
 
     const trySignIn = async () => {
       const email = container.querySelector("#steward-email")?.value.trim();
@@ -130,7 +146,9 @@ export function mount(container) {
       } catch (err) {
         btn.disabled = false;
         btn.textContent = "Enter Steward desk";
-        return msg(err.message || "Could not verify steward role.", true);
+        msg(err.message || "Could not verify steward role.", true);
+        container.querySelector("#steward-to-community")?.focus();
+        return;
       }
     };
 
