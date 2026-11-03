@@ -11,6 +11,18 @@ access token statement:
 `const { data: { session } } = await supabase.auth.getSession();`
 `console.log(session?.access_token);`
 
+1. declare the access token:
+`$token = "YOUR_SUPABASE_ACCESS_TOKEN"`
+
+2. configure the backend url
+`$baseUrl = "http://localhost:4000"`
+
+3. create the authorization headers
+`$headers = @{`
+`    Authorization = "Bearer $token"`
+
+`}`
+
 # BleMap
 
 > *Find the fires nobody is putting out.*
