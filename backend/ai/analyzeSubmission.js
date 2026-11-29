@@ -3,6 +3,7 @@ import {
   MIN_SUBMIT_WORDS,
   normalizeSubmitText,
 } from "../lib/normalizeSubmitText.js";
+import { classifyMatches } from "../services/caseSimilarity.js";
 
 const LAW_KEYWORDS = /\b(court|lawyer|legal|sue|tenant|landlord|contract)\b/i;
 const MED_KEYWORDS = /\b(doctor|hospital|diagnosis|medicine|symptom|prescription)\b/i;
@@ -54,7 +55,11 @@ function detectDomain(text) {
   return "general";
 }
 
-function heuristicAnalyze(text, existingCases = []) {
+const PROBLEM_CUE =
+  /\b(because|cannot|can't|won't|unable|refus|harm|fail|broken|delay|unfair|denied|stuck|problem|issue|no one|nobody|dispute|withheld|hidden fees?)\b/i;
+const JUNK_LEAD = /^(lorem ipsum|asdf|test test|aaaa|xxxx)/i;
+
+function heuristicAnalyze(text, existingCases = [], opts = {}) {
   const trimmed = normalizeSubmitText(text);
   const count = wordCount(trimmed);
 
@@ -111,6 +116,20 @@ function heuristicAnalyze(text, existingCases = []) {
       ? 0.75
       : Math.min(0.35 + wordCount / 80, 0.95);
 
+  if (opts.strict && (JUNK_LEAD.test(trimmed) || !PROBLEM_CUE.test(trimmed))) {
+    const coach = buildRejectionCoach(trimmed);
+    return {
+      isValid: false,
+      rejectionMessage:
+        "AI assist is offline, so this needs a clearer real-world problem: who is harmed and what goes wrong.",
+      rejectionReason: "heuristic_strict",
+      suggestions: coach.suggestions,
+      expandPrompt: coach.expandPrompt,
+      wordCount: count,
+      wordsRequired: MIN_SUBMIT_WORDS,
+    };
+  }
+
   return {
     isValid: true,
     isDuplicate: Boolean(duplicateCase),
@@ -134,7 +153,7 @@ async function geminiAnalyze(text, existingCases) {
   const key = process.env.GEMINI_API_KEY;
   if (!key) return null;
 
-  const model = process.env.GEMINI_MODEL || "gemini-2.0-flash";
+  const model = process.env.GEMINI_MODEL || "gemini-3.6-flash";
   const caseList = existingCases
     .filter((c) => c.status === "published")
     .slice(0, 15)
@@ -189,17 +208,75 @@ function enrichRejection(result, originalText) {
   };
 }
 
-export async function analyzeSubmission(text, existingCases = []) {
+function applyEmbeddingMatches(result, embeddingMatches = [], existingCases = []) {
+  if (!result) return result;
+  const classified = classifyMatches(embeddingMatches, existingCases);
+
+  if (result.isValid === false) {
+    return { ...result, related: classified.related };
+  }
+
+  // Embedding merge wins over weak Gemini/heuristic duplicate guesses
+  if (classified.isDuplicate) {
+    return {
+      ...result,
+      isDuplicate: true,
+      duplicateCaseId: classified.duplicateCaseId,
+      duplicateCase: classified.duplicateCase,
+      embeddingSimilarity: classified.similarity,
+      related: classified.related,
+      matchSource: "embedding",
+    };
+  }
+
+  // Keep Gemini/heuristic duplicate if present; still surface related suggestions
+  if (result.isDuplicate && result.duplicateCaseId) {
+    const fromRelated = classified.related.find(
+      (r) => String(r.id) === String(result.duplicateCaseId)
+    );
+    return {
+      ...result,
+      embeddingSimilarity: fromRelated?.similarity ?? classified.similarity ?? 0,
+      related: classified.related.length ? classified.related : result.related,
+      matchSource: result.matchSource || "model",
+    };
+  }
+
+  return {
+    ...result,
+    related: classified.related,
+    embeddingSimilarity: classified.similarity || 0,
+    matchSource: classified.matchSource,
+  };
+}
+
+/**
+ * @param {string} text
+ * @param {object[]} [existingCases]
+ * @param {{ embeddingMatches?: object[] }} [opts]
+ */
+export async function analyzeSubmission(text, existingCases = [], opts = {}) {
   const normalized = normalizeSubmitText(text);
+  const embeddingMatches = opts.embeddingMatches || [];
   try {
     const gemini = await geminiAnalyze(normalized, existingCases);
     if (gemini?.isValid === false || gemini?.structured) {
-      return enrichRejection(gemini, normalized);
+      return applyEmbeddingMatches(
+        enrichRejection(gemini, normalized),
+        embeddingMatches,
+        existingCases
+      );
     }
   } catch (err) {
     console.warn("AI analyze fallback:", err.message);
   }
-  return heuristicAnalyze(normalized, existingCases);
+  return applyEmbeddingMatches(
+    heuristicAnalyze(normalized, existingCases, {
+      strict: Boolean(opts.strictHeuristic),
+    }),
+    embeddingMatches,
+    existingCases
+  );
 }
 
 export { MIN_SUBMIT_WORDS };

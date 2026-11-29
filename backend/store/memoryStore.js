@@ -69,6 +69,10 @@ function seedCases() {
     status: "published",
     confirmation_count: CONFIRMATIONS_REQUIRED,
     source: "seed",
+    flagged: false,
+    flag_reason: null,
+    flagged_at: null,
+    flagged_by: null,
     raw_input: c.summary,
     cta_text: "Claim and propose a solution path.",
     created_at: new Date().toISOString(),
@@ -119,7 +123,7 @@ export function createMemoryStore() {
   }
 
   function publishedCases() {
-    return cases.filter((c) => c.status === "published");
+    return cases.filter((c) => c.status === "published" && !c.flagged);
   }
 
   function maxPain() {
@@ -173,29 +177,69 @@ export function createMemoryStore() {
       return listEnriched(userId, { prospector: true, filters });
     },
 
-    async getCase(id) {
+    async getCase(id, userId = null) {
       const c = findCase(id);
       if (!c) return null;
       const caseSolves = solves.filter((s) => s.case_id === id);
-      return enrichCase(c, { solves: caseSolves, maxPain: maxPain() });
+      return enrichCase(
+        {
+          ...c,
+          user_confirmed: userId
+            ? confirmations.has(`${id}:${userId}`)
+            : false,
+          user_pained: userId ? painVotes.has(`${id}:${userId}`) : false,
+        },
+        { solves: caseSolves, maxPain: maxPain() }
+      );
+    },
+
+    async getRelatedCases(id, { limit = 5 } = {}) {
+      const c = findCase(id);
+      if (!c?.embedding) return [];
+      const { findSimilarCases } = await import("../services/caseSimilarity.js");
+      const matches = await findSimilarCases(c.embedding, {
+        candidates: cases,
+        matchCount: limit + 1,
+        threshold: 0.5,
+      });
+      return matches.filter((m) => String(m.id) !== String(id)).slice(0, limit);
     },
 
     async analyzeSubmit({ text, userId }) {
-      const analysis = await analyzeSubmission(text, cases);
+      const { generateEmbedding } = await import("../services/embeddingService.js");
+      const { findSimilarCases } = await import("../services/caseSimilarity.js");
+      const embedding = await generateEmbedding(text);
+      const embeddingMatches = embedding
+        ? await findSimilarCases(embedding, {
+            candidates: cases,
+            matchCount: 5,
+            threshold: Number(process.env.EMBEDDING_SUGGEST_THRESHOLD ?? 0.5),
+          })
+        : [];
+      const analysis = await analyzeSubmission(text, cases, {
+        embeddingMatches,
+        strictHeuristic: true,
+      });
       const draftId = randomUUID();
       drafts.set(draftId, {
         id: draftId,
         raw_input: text,
         user_id: userId,
         analysis,
+        embedding,
         created_at: Date.now(),
+        expiresAt: Date.now() + 24 * 60 * 60 * 1000,
       });
-      return { draftId, ...analysis };
+      return { draftId, ...analysis, embeddingAvailable: Boolean(embedding) };
     },
 
-    async confirmSubmit({ draftId, userId, mergeIntoCaseId }) {
+    async confirmSubmit({ draftId, userId, mergeIntoCaseId, forceNew = false }) {
       const draft = drafts.get(draftId);
       if (!draft) return { error: "Draft not found or expired", status: 404 };
+      if (draft.expiresAt && draft.expiresAt < Date.now()) {
+        drafts.delete(draftId);
+        return { error: "Draft not found or expired", status: 404 };
+      }
       if (draft.user_id && userId && draft.user_id !== userId) {
         return { error: "Not authorized for this draft", status: 403 };
       }
@@ -205,7 +249,10 @@ export function createMemoryStore() {
         return { error: analysis.rejectionMessage || "Invalid submission", status: 400 };
       }
 
-      if (mergeIntoCaseId || analysis.isDuplicate) {
+      const shouldMerge =
+        !forceNew && Boolean(mergeIntoCaseId || analysis.isDuplicate);
+
+      if (shouldMerge) {
         const targetId = mergeIntoCaseId || analysis.duplicateCaseId;
         const existing = findCase(targetId);
         if (!existing) return { error: "Duplicate case not found", status: 404 };
@@ -214,10 +261,25 @@ export function createMemoryStore() {
         return {
           matched: true,
           case: enrichCase(existing, { maxPain: maxPain() }),
+          message:
+            "Matched an existing case — your report was added as +1 pain. Opening that case.",
         };
       }
 
       const s = analysis.structured;
+      let embedding = draft.embedding;
+      if (!embedding) {
+        const { generateEmbedding, textForCaseEmbedding } = await import(
+          "../services/embeddingService.js"
+        );
+        embedding = await generateEmbedding(
+          textForCaseEmbedding({
+            topic: s.topic,
+            summary: s.summary,
+            raw_input: draft.raw_input,
+          })
+        );
+      }
       const created = {
         id: randomUUID(),
         topic: s.topic,
@@ -237,6 +299,7 @@ export function createMemoryStore() {
         source: "user",
         cta_text: s.cta_text,
         submitted_by: userId,
+        embedding: embedding || null,
         created_at: new Date().toISOString(),
       };
       cases.push(created);
@@ -290,7 +353,7 @@ export function createMemoryStore() {
         confirmation_count: c.confirmation_count,
         status: c.status,
         published: c.status === "published",
-        case: enrichCase(c, { maxPain: maxPain() }),
+        case: await this.getCase(caseId, userId),
       };
     },
 
@@ -525,6 +588,256 @@ export function createMemoryStore() {
 
     async runScrapePipeline() {
       return runScrapeJob(ingestionAdapter());
+    },
+
+    async adminListModeration() {
+      return [...cases]
+        .map((c) =>
+          enrichCase(c, {
+            solves: solves.filter((s) => s.case_id === c.id),
+            maxPain: maxPain(),
+          })
+        )
+        .sort(
+          (a, b) =>
+            new Date(b.created_at || 0).getTime() -
+            new Date(a.created_at || 0).getTime()
+        );
+    },
+
+    async adminPublish(caseId, actorId, reason = null) {
+      const c = findCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      c.status = "published";
+      c.confirmation_count = Math.max(
+        c.confirmation_count ?? 0,
+        CONFIRMATIONS_REQUIRED
+      );
+      logEvent({
+        caseId,
+        eventType: "status_changed",
+        actorId,
+        source: "admin",
+        metadata: { to: "published", reason: reason || undefined },
+      });
+      return {
+        case: enrichCase(c, {
+          solves: solves.filter((s) => s.case_id === c.id),
+          maxPain: maxPain(),
+        }),
+      };
+    },
+
+    async adminHide(caseId, actorId, reason = null) {
+      const c = findCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      c.status = "archived";
+      logEvent({
+        caseId,
+        eventType: "status_changed",
+        actorId,
+        source: "admin",
+        metadata: { to: "archived", reason: reason || undefined },
+      });
+      return {
+        case: enrichCase(c, {
+          solves: solves.filter((s) => s.case_id === c.id),
+          maxPain: maxPain(),
+        }),
+      };
+    },
+
+    async adminRestore(caseId, actorId, reason = null) {
+      const c = findCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      c.status =
+        (c.confirmation_count ?? 0) >= CONFIRMATIONS_REQUIRED
+          ? "published"
+          : "pending";
+      logEvent({
+        caseId,
+        eventType: "status_changed",
+        actorId,
+        source: "admin",
+        metadata: { to: c.status, reason: reason || undefined },
+      });
+      return {
+        case: enrichCase(c, {
+          solves: solves.filter((s) => s.case_id === c.id),
+          maxPain: maxPain(),
+        }),
+      };
+    },
+
+    async adminUnclaim(caseId, actorId, reason = null) {
+      const c = findCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      c.claimed_by = null;
+      if (c.lifecycle_state === "orange" || c.lifecycle_state === "green") {
+        c.lifecycle_state = "grey";
+      }
+      logEvent({
+        caseId,
+        eventType: "unclaimed",
+        actorId,
+        source: "admin",
+        metadata: { reason: reason || undefined },
+      });
+      return {
+        case: enrichCase(c, {
+          solves: solves.filter((s) => s.case_id === c.id),
+          maxPain: maxPain(),
+        }),
+      };
+    },
+
+    async adminPatch(caseId, actorId, body = {}, reason = null) {
+      const { pickAdminEdits } = await import("../lib/adminCases.js");
+      const picked = pickAdminEdits(body);
+      if (picked.error) return picked;
+      const c = findCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      Object.assign(c, picked.patch);
+      logEvent({
+        caseId,
+        eventType: "admin_edited",
+        actorId,
+        source: "admin",
+        metadata: {
+          fields: Object.keys(picked.patch),
+          reason: reason || undefined,
+        },
+      });
+      return {
+        case: enrichCase(c, {
+          solves: solves.filter((s) => s.case_id === c.id),
+          maxPain: maxPain(),
+        }),
+      };
+    },
+
+    async adminMerge(sourceId, targetId, actorId, reason = null) {
+      if (sourceId === targetId) {
+        return { error: "Cannot merge a case into itself", status: 400 };
+      }
+      const source = findCase(sourceId);
+      const target = findCase(targetId);
+      if (!source || !target) {
+        return { error: "Case not found", status: 404 };
+      }
+      target.pain_count =
+        (target.pain_count ?? 0) + Math.max(1, source.pain_count ?? 1);
+      for (const s of solves) {
+        if (s.case_id === sourceId) s.case_id = targetId;
+      }
+      target.solve_count = solves.filter((s) => s.case_id === targetId).length;
+      if (source.status === "published" && target.status === "pending") {
+        target.status = "published";
+        target.confirmation_count = Math.max(
+          target.confirmation_count ?? 0,
+          CONFIRMATIONS_REQUIRED
+        );
+      }
+      source.status = "archived";
+      source.claimed_by = null;
+      if (source.lifecycle_state !== "green") source.lifecycle_state = "grey";
+      logEvent({
+        caseId: targetId,
+        eventType: "merged_case",
+        actorId,
+        source: "admin",
+        metadata: {
+          from_case_id: sourceId,
+          reason: reason || undefined,
+        },
+      });
+      logEvent({
+        caseId: sourceId,
+        eventType: "status_changed",
+        actorId,
+        source: "admin",
+        metadata: {
+          to: "archived",
+          merged_into: targetId,
+          reason: reason || undefined,
+        },
+      });
+      return {
+        case: enrichCase(target, {
+          solves: solves.filter((s) => s.case_id === targetId),
+          maxPain: maxPain(),
+        }),
+        archived: enrichCase(source, { maxPain: maxPain() }),
+      };
+    },
+
+    async adminUnacceptSolve(solveId, actorId, reason = null) {
+      const solve = solves.find((s) => s.id === solveId);
+      if (!solve) return { error: "Solution not found", status: 404 };
+      const c = findCase(solve.case_id);
+      if (!c) return { error: "Case not found", status: 404 };
+      solve.accepted = false;
+      if (c.lifecycle_state === "green") {
+        c.lifecycle_state = c.claimed_by ? "orange" : "grey";
+      }
+      logEvent({
+        caseId: c.id,
+        eventType: "solve_unaccepted",
+        actorId,
+        source: "admin",
+        metadata: { solve_id: solveId, reason: reason || undefined },
+      });
+      return {
+        solve,
+        case: enrichCase(c, {
+          solves: solves.filter((s) => s.case_id === c.id),
+          maxPain: maxPain(),
+        }),
+      };
+    },
+
+    async adminFlag(caseId, actorId, reason = null) {
+      const c = findCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      c.flagged = true;
+      c.flag_reason = reason || c.flag_reason || null;
+      c.flagged_at = new Date().toISOString();
+      c.flagged_by = actorId;
+      logEvent({
+        caseId,
+        eventType: "flagged",
+        actorId,
+        source: "admin",
+        metadata: { reason: reason || undefined },
+      });
+      return {
+        case: enrichCase(c, {
+          solves: solves.filter((s) => s.case_id === c.id),
+          maxPain: maxPain(),
+        }),
+      };
+    },
+
+    async adminUnflag(caseId, actorId, reason = null) {
+      const c = findCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      c.flagged = false;
+      c.flag_reason = null;
+      c.flagged_at = null;
+      c.flagged_by = null;
+      logEvent({
+        caseId,
+        eventType: "unflagged",
+        actorId,
+        source: "admin",
+        metadata: { reason: reason || undefined },
+      });
+      return {
+        case: enrichCase(c, {
+          solves: solves.filter((s) => s.case_id === c.id),
+          maxPain: maxPain(),
+        }),
+      };
     },
 
     /** @deprecated direct submit — use analyze + confirm */

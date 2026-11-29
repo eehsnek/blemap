@@ -17,6 +17,55 @@ import { randomUUID } from "node:crypto";
 import { createSupabaseIngestionAdapter } from "../ingestion/adapters/supabaseAdapter.js";
 import { runScrapeJob } from "../ingestion/runScrapeJob.js";
 
+const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
+
+async function persistSubmitDraft(supabase, draft) {
+  const { error } = await supabase.from("submit_drafts").upsert({
+    id: draft.id,
+    user_id: draft.user_id || null,
+    raw_input: draft.raw_input,
+    analysis: draft.analysis,
+    expires_at: new Date(draft.expiresAt).toISOString(),
+  });
+  if (error) throw error;
+}
+
+async function loadSubmitDraft(supabase, drafts, draftId) {
+  const mem = drafts.get(draftId);
+  if (mem) {
+    if (mem.expiresAt && mem.expiresAt < Date.now()) {
+      drafts.delete(draftId);
+    } else {
+      return mem;
+    }
+  }
+  const { data, error } = await supabase
+    .from("submit_drafts")
+    .select("id, user_id, raw_input, analysis, expires_at")
+    .eq("id", draftId)
+    .maybeSingle();
+  if (error || !data) return null;
+  if (data.expires_at && new Date(data.expires_at).getTime() < Date.now()) {
+    await supabase.from("submit_drafts").delete().eq("id", draftId);
+    return null;
+  }
+  const draft = {
+    id: data.id,
+    user_id: data.user_id,
+    raw_input: data.raw_input,
+    analysis: data.analysis,
+    embedding: null,
+    expiresAt: data.expires_at ? new Date(data.expires_at).getTime() : 0,
+  };
+  drafts.set(draftId, draft);
+  return draft;
+}
+
+async function dropSubmitDraft(supabase, drafts, draftId) {
+  drafts.delete(draftId);
+  await supabase.from("submit_drafts").delete().eq("id", draftId).catch(() => {});
+}
+
 function createSupabaseStore() {
   const url = process.env.SUPABASE_URL;
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -112,7 +161,10 @@ function createSupabaseStore() {
     async listMatrixCases(userId, filters = {}) {
       const rows = await fetchCasesQuery({ publishedOnly: true, ...filters });
       const enriched = await enrichAll(rows, userId);
-      return applyCaseFilters(enriched, filters);
+      return applyCaseFilters(
+        enriched.filter((c) => !c.flagged),
+        filters
+      );
     },
 
     async listProspectorCases(userId, filters = {}) {
@@ -122,33 +174,83 @@ function createSupabaseStore() {
         .sort((a, b) => b.gap_score - a.gap_score);
     },
 
-    async getCase(id) {
+    async getCase(id, userId = null) {
       const { data: c, error } = await supabase
         .from("cases")
         .select("*")
         .eq("id", id)
         .maybeSingle();
       if (error || !c) return null;
-      return enrichRow(c, null, await maxPain());
+      return enrichRow(c, userId, await maxPain());
+    },
+
+    async getRelatedCases(id, { limit = 5 } = {}) {
+      const { data: c } = await supabase
+        .from("cases")
+        .select("id, embedding")
+        .eq("id", id)
+        .maybeSingle();
+      if (!c?.embedding) return [];
+      const { findSimilarCases } = await import("../services/caseSimilarity.js");
+      const matches = await findSimilarCases(c.embedding, {
+        matchCount: limit + 1,
+        threshold: 0.5,
+      });
+      return matches.filter((m) => String(m.id) !== String(id)).slice(0, limit);
     },
 
     async analyzeSubmit({ text, userId }) {
+      const { generateEmbedding } = await import("../services/embeddingService.js");
+      const { findSimilarCases } = await import("../services/caseSimilarity.js");
       const rows = await fetchCasesQuery();
-      const analysis = await analyzeSubmission(text, rows);
+      const embedding = await generateEmbedding(text);
+      const embeddingMatches = embedding
+        ? await findSimilarCases(embedding, {
+            candidates: rows,
+            matchCount: 5,
+            // suggest floor; classifyMatches applies merge threshold
+            threshold: Number(process.env.EMBEDDING_SUGGEST_THRESHOLD ?? 0.5),
+          })
+        : [];
+      const analysis = await analyzeSubmission(text, rows, {
+        embeddingMatches,
+        strictHeuristic: true,
+      });
       const draftId = randomUUID();
-      drafts.set(draftId, { id: draftId, raw_input: text, user_id: userId, analysis });
-      return { draftId, ...analysis };
+      const draft = {
+        id: draftId,
+        raw_input: text,
+        user_id: userId,
+        analysis,
+        embedding,
+        expiresAt: Date.now() + DRAFT_TTL_MS,
+      };
+      drafts.set(draftId, draft);
+      await persistSubmitDraft(supabase, draft).catch((err) => {
+        console.warn("submit_drafts persist:", err.message);
+      });
+      return {
+        draftId,
+        ...analysis,
+        embeddingAvailable: Boolean(embedding),
+      };
     },
 
-    async confirmSubmit({ draftId, userId, mergeIntoCaseId }) {
-      const draft = drafts.get(draftId);
-      if (!draft) return { error: "Draft not found", status: 404 };
+    async confirmSubmit({ draftId, userId, mergeIntoCaseId, forceNew = false }) {
+      const draft = await loadSubmitDraft(supabase, drafts, draftId);
+      if (!draft) return { error: "Draft not found or expired", status: 404 };
+      if (draft.user_id && userId && draft.user_id !== userId) {
+        return { error: "Not authorized for this draft", status: 403 };
+      }
       const { analysis } = draft;
       if (!analysis.isValid) {
         return { error: analysis.rejectionMessage, status: 400 };
       }
 
-      if (mergeIntoCaseId || analysis.isDuplicate) {
+      const shouldMerge =
+        !forceNew && Boolean(mergeIntoCaseId || analysis.isDuplicate);
+
+      if (shouldMerge) {
         const id = mergeIntoCaseId || analysis.duplicateCaseId;
         const c = await this.getCase(id);
         if (!c) return { error: "Case not found", status: 404 };
@@ -156,11 +258,39 @@ function createSupabaseStore() {
           .from("cases")
           .update({ pain_count: c.pain_count + 1 })
           .eq("id", id);
-        drafts.delete(draftId);
-        return { matched: true, case: await this.getCase(id) };
+        await dropSubmitDraft(supabase, drafts, draftId);
+        await logEvent({
+          caseId: id,
+          eventType: "merged_signal",
+          actorId: userId,
+          source: "user",
+          metadata: {
+            via: "embedding",
+            similarity: analysis.embeddingSimilarity ?? null,
+          },
+        }).catch(() => {});
+        return {
+          matched: true,
+          case: await this.getCase(id),
+          message:
+            "Matched an existing case — your report was added as +1 pain. Opening that case.",
+        };
       }
 
       const s = analysis.structured;
+      let embedding = draft.embedding;
+      if (!embedding) {
+        const { generateEmbedding, textForCaseEmbedding } = await import(
+          "../services/embeddingService.js"
+        );
+        embedding = await generateEmbedding(
+          textForCaseEmbedding({
+            topic: s.topic,
+            summary: s.summary,
+            raw_input: draft.raw_input,
+          })
+        );
+      }
       const { data, error } = await supabase
         .from("cases")
         .insert({
@@ -177,11 +307,12 @@ function createSupabaseStore() {
           source: "user",
           cta_text: s.cta_text,
           submitted_by: userId,
+          ...(embedding ? { embedding } : {}),
         })
         .select()
         .single();
       if (error) throw error;
-      drafts.delete(draftId);
+      await dropSubmitDraft(supabase, drafts, draftId);
       await logEvent({
         caseId: data.id,
         eventType: "submitted",
@@ -238,7 +369,7 @@ function createSupabaseStore() {
         confirmation_count: next,
         status,
         published: status === "published",
-        case: await this.getCase(caseId),
+        case: await this.getCase(caseId, userId),
       };
     },
 
@@ -299,18 +430,34 @@ function createSupabaseStore() {
         return { error: "Only published cases can be claimed", status: 400 };
       }
       if (c.claimed_by === userId) {
-        await supabase
+        const { data: unclaimed, error: unclaimErr } = await supabase
           .from("cases")
           .update({ claimed_by: null, lifecycle_state: "grey" })
-          .eq("id", caseId);
+          .eq("id", caseId)
+          .eq("claimed_by", userId)
+          .select("id")
+          .maybeSingle();
+        if (unclaimErr) throw unclaimErr;
+        if (!unclaimed) {
+          return { error: "Already claimed", status: 409 };
+        }
         await logEvent({ caseId, eventType: "unclaimed", actorId: userId });
         return { state: "unclaimed" };
       }
       if (c.claimed_by) return { error: "Already claimed", status: 409 };
-      await supabase
+
+      // Atomic claim: only succeed if still unclaimed (SR-07).
+      const { data: claimed, error: claimErr } = await supabase
         .from("cases")
         .update({ claimed_by: userId, lifecycle_state: "orange" })
-        .eq("id", caseId);
+        .eq("id", caseId)
+        .is("claimed_by", null)
+        .select("id")
+        .maybeSingle();
+      if (claimErr) throw claimErr;
+      if (!claimed) {
+        return { error: "Already claimed", status: 409 };
+      }
       await logEvent({ caseId, eventType: "claimed", actorId: userId });
       return { state: "claimed" };
     },
@@ -509,6 +656,262 @@ function createSupabaseStore() {
 
     async runScrapePipeline() {
       return runScrapeJob(ingestionAdapter());
+    },
+
+    async adminListModeration(userId = null) {
+      const rows = await fetchCasesQuery({});
+      const enriched = await enrichAll(rows, userId);
+      return enriched.sort(
+        (a, b) =>
+          new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+      );
+    },
+
+    async adminPublish(caseId, actorId, reason = null) {
+      const c = await this.getCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      await supabase
+        .from("cases")
+        .update({
+          status: "published",
+          confirmation_count: Math.max(
+            c.confirmation_count ?? 0,
+            CONFIRMATIONS_REQUIRED
+          ),
+        })
+        .eq("id", caseId);
+      await logEvent({
+        caseId,
+        eventType: "status_changed",
+        actorId,
+        source: "admin",
+        metadata: { to: "published", reason: reason || undefined },
+      });
+      return { case: await this.getCase(caseId, actorId) };
+    },
+
+    async adminHide(caseId, actorId, reason = null) {
+      const c = await this.getCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      await supabase
+        .from("cases")
+        .update({ status: "archived" })
+        .eq("id", caseId);
+      await logEvent({
+        caseId,
+        eventType: "status_changed",
+        actorId,
+        source: "admin",
+        metadata: { to: "archived", reason: reason || undefined },
+      });
+      return { case: await this.getCase(caseId, actorId) };
+    },
+
+    async adminRestore(caseId, actorId, reason = null) {
+      const c = await this.getCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      const nextStatus =
+        (c.confirmation_count ?? 0) >= CONFIRMATIONS_REQUIRED
+          ? "published"
+          : "pending";
+      await supabase
+        .from("cases")
+        .update({ status: nextStatus })
+        .eq("id", caseId);
+      await logEvent({
+        caseId,
+        eventType: "status_changed",
+        actorId,
+        source: "admin",
+        metadata: { to: nextStatus, reason: reason || undefined },
+      });
+      return { case: await this.getCase(caseId, actorId) };
+    },
+
+    async adminUnclaim(caseId, actorId, reason = null) {
+      const c = await this.getCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      await supabase
+        .from("cases")
+        .update({ claimed_by: null, lifecycle_state: "grey" })
+        .eq("id", caseId);
+      await logEvent({
+        caseId,
+        eventType: "unclaimed",
+        actorId,
+        source: "admin",
+        metadata: { reason: reason || undefined },
+      });
+      return { case: await this.getCase(caseId, actorId) };
+    },
+
+    async adminPatch(caseId, actorId, body = {}, reason = null) {
+      const { pickAdminEdits } = await import("../lib/adminCases.js");
+      const picked = pickAdminEdits(body);
+      if (picked.error) return picked;
+      const c = await this.getCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      const { error } = await supabase
+        .from("cases")
+        .update(picked.patch)
+        .eq("id", caseId);
+      if (error) throw error;
+      await logEvent({
+        caseId,
+        eventType: "admin_edited",
+        actorId,
+        source: "admin",
+        metadata: {
+          fields: Object.keys(picked.patch),
+          reason: reason || undefined,
+        },
+      });
+      return { case: await this.getCase(caseId, actorId) };
+    },
+
+    async adminMerge(sourceId, targetId, actorId, reason = null) {
+      if (sourceId === targetId) {
+        return { error: "Cannot merge a case into itself", status: 400 };
+      }
+      const source = await this.getCase(sourceId);
+      const target = await this.getCase(targetId);
+      if (!source || !target) {
+        return { error: "Case not found", status: 404 };
+      }
+
+      const nextPain =
+        (target.pain_count ?? 0) + Math.max(1, source.pain_count ?? 1);
+      const targetUpdate = { pain_count: nextPain };
+      if (source.status === "published" && target.status === "pending") {
+        targetUpdate.status = "published";
+        targetUpdate.confirmation_count = Math.max(
+          target.confirmation_count ?? 0,
+          CONFIRMATIONS_REQUIRED
+        );
+      }
+
+      await supabase.from("cases").update(targetUpdate).eq("id", targetId);
+      await supabase
+        .from("solves")
+        .update({ case_id: targetId })
+        .eq("case_id", sourceId);
+      await supabase
+        .from("cases")
+        .update({
+          status: "archived",
+          claimed_by: null,
+          lifecycle_state:
+            source.lifecycle_state === "green" ? "green" : "grey",
+        })
+        .eq("id", sourceId);
+
+      const { count } = await supabase
+        .from("solves")
+        .select("*", { count: "exact", head: true })
+        .eq("case_id", targetId);
+      if (typeof count === "number") {
+        await supabase
+          .from("cases")
+          .update({ solve_count: count })
+          .eq("id", targetId);
+      }
+
+      await logEvent({
+        caseId: targetId,
+        eventType: "merged_case",
+        actorId,
+        source: "admin",
+        metadata: {
+          from_case_id: sourceId,
+          reason: reason || undefined,
+        },
+      });
+      await logEvent({
+        caseId: sourceId,
+        eventType: "status_changed",
+        actorId,
+        source: "admin",
+        metadata: {
+          to: "archived",
+          merged_into: targetId,
+          reason: reason || undefined,
+        },
+      });
+
+      return {
+        case: await this.getCase(targetId, actorId),
+        archived: await this.getCase(sourceId, actorId),
+      };
+    },
+
+    async adminUnacceptSolve(solveId, actorId, reason = null) {
+      const { data: solve } = await supabase
+        .from("solves")
+        .select("*, cases(claimed_by, id, lifecycle_state)")
+        .eq("id", solveId)
+        .single();
+      if (!solve) return { error: "Solution not found", status: 404 };
+      await supabase.from("solves").update({ accepted: false }).eq("id", solveId);
+      const claimed = solve.cases?.claimed_by;
+      await supabase
+        .from("cases")
+        .update({ lifecycle_state: claimed ? "orange" : "grey" })
+        .eq("id", solve.case_id);
+      await logEvent({
+        caseId: solve.case_id,
+        eventType: "solve_unaccepted",
+        actorId,
+        source: "admin",
+        metadata: { solve_id: solveId, reason: reason || undefined },
+      });
+      return {
+        solve: { ...solve, accepted: false },
+        case: await this.getCase(solve.case_id, actorId),
+      };
+    },
+
+    async adminFlag(caseId, actorId, reason = null) {
+      const c = await this.getCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      await supabase
+        .from("cases")
+        .update({
+          flagged: true,
+          flag_reason: reason || c.flag_reason || null,
+          flagged_at: new Date().toISOString(),
+          flagged_by: actorId,
+        })
+        .eq("id", caseId);
+      await logEvent({
+        caseId,
+        eventType: "flagged",
+        actorId,
+        source: "admin",
+        metadata: { reason: reason || undefined },
+      });
+      return { case: await this.getCase(caseId, actorId) };
+    },
+
+    async adminUnflag(caseId, actorId, reason = null) {
+      const c = await this.getCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      await supabase
+        .from("cases")
+        .update({
+          flagged: false,
+          flag_reason: null,
+          flagged_at: null,
+          flagged_by: null,
+        })
+        .eq("id", caseId);
+      await logEvent({
+        caseId,
+        eventType: "unflagged",
+        actorId,
+        source: "admin",
+        metadata: { reason: reason || undefined },
+      });
+      return { case: await this.getCase(caseId, actorId) };
     },
 
     async submitCase({ text }) {
