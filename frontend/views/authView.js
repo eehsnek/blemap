@@ -349,7 +349,7 @@ export function showForgotForm() {
   setTabsVisible(false);
   forms.innerHTML = `
     <h2 class="auth-subhead">Reset password</h2>
-    <p class="auth-hint">Enter the email on your account. We send a reset code if that address exists — we will not say whether it does.</p>
+    <p class="auth-hint">Enter the email on your account. We send a reset email if that address exists — we will not say whether it does.</p>
     <label class="steward-auth-label" for="forgot-email">Email</label>
     <input id="forgot-email" type="email" autocomplete="username" placeholder="Email" class="auth-field" />
     <button type="button" id="forgot-send-btn" class="auth-btn auth-btn-login">Send reset instructions</button>
@@ -371,14 +371,24 @@ export function showForgotForm() {
       return msg(result.data.error || "Could not send reset instructions.", true);
     }
 
-    saveResetPrefill({
-      email,
-      otp: result.data.dev?.otp || "",
-      local: Boolean(result.data.dev?.otp),
-    });
-    msg("Check your email for a reset code, then set a new password.");
-    navigate("reset-password");
-    showResetForm();
+    saveResetPrefill({ email });
+    msg(
+      result.data.message ||
+        "If an account exists for that email, we sent a reset email. Open the link in that message, or enter the code if one is included. Check spam."
+    );
+    const formsEl = document.getElementById("auth-forms");
+    if (formsEl && !document.getElementById("goto-reset-btn")) {
+      const next = document.createElement("button");
+      next.type = "button";
+      next.id = "goto-reset-btn";
+      next.className = "auth-link-btn";
+      next.textContent = "I have a reset code →";
+      next.addEventListener("click", () => {
+        navigate("reset-password");
+        showResetForm({ email });
+      });
+      formsEl.appendChild(next);
+    }
   };
 
   document.getElementById("forgot-send-btn")?.addEventListener("click", send);
@@ -401,14 +411,13 @@ export function showResetForm(prefill = {}) {
   setTabsVisible(false);
   const stored = readResetPrefill();
   const email = prefill.email || stored.email || "";
-  const otp = prefill.otp || stored.otp || "";
   const recoverySession = isPasswordRecoveryPending();
   forms.innerHTML = `
     <h2 class="auth-subhead">Choose a new password</h2>
     <p class="auth-hint">${
       recoverySession
         ? "Your reset link is verified. Set a new password to continue."
-        : "Enter the email, the reset code from your message, and a new password."
+        : "Open the reset link in your email, or type the code from that message if it includes one."
     }</p>
     <label class="steward-auth-label" for="reset-email">Email</label>
     <input id="reset-email" type="email" autocomplete="username" placeholder="Email" class="auth-field" value="${escapeAttr(email)}" />
@@ -416,8 +425,8 @@ export function showResetForm(prefill = {}) {
       recoverySession
         ? ""
         : `<label class="steward-auth-label" for="reset-otp">Reset code</label>
-           <input id="reset-otp" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Code from your email" class="auth-field" value="${escapeAttr(otp)}" />
-           <p class="auth-hint">Use the code from your email. It expires after a short time.</p>`
+           <input id="reset-otp" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Code from your email" class="auth-field" />
+           <p class="auth-hint">Leave this blank if you used the email link. Codes expire after a short time.</p>`
     }
     <label class="steward-auth-label" for="reset-password">New password</label>
     ${passwordRow("reset-password", { autocomplete: "new-password", placeholder: "New password (min 8, letter + number)" })}

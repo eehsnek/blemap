@@ -99,6 +99,7 @@ describe("auth lockout store", { concurrency: false }, () => {
     assert.equal(missing.status, 200);
     assert.equal(missing.body.ok, true);
     assert.equal(missing.body.message, GENERIC_FORGOT_OK);
+    assert.equal(missing.body.dev, undefined);
   });
 
   test("forgot-password rate-limits repeated requests", async () => {

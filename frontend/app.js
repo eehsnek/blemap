@@ -466,8 +466,8 @@ async function handleRouteChange(route) {
     return;
   }
 
-  showAppOnly();
   await renderRoute(route);
+  showAppOnly();
 }
 
 async function init() {

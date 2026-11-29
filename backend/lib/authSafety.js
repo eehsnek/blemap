@@ -406,39 +406,24 @@ export async function requestPasswordReset(email, ip, req) {
 
   await recordForgotRequest(normalized, ip);
 
-  const admin = getSupabaseAdmin();
+  const anon = getSupabaseAnon();
   const redirectTo = recoveryRedirectUrl(req);
-  let recoveryUrl = null;
-  let otp = null;
 
-  if (admin) {
+  if (anon) {
     try {
-      const { data } = await admin.auth.admin.generateLink({
-        type: "recovery",
-        email: normalized,
-        options: { redirectTo },
-      });
-      recoveryUrl = data?.properties?.action_link || null;
-      otp = data?.properties?.email_otp || null;
+      await anon.auth.resetPasswordForEmail(normalized, { redirectTo });
     } catch {
       /* still return generic success */
     }
   }
 
-  const body = {
-    ok: true,
-    message: GENERIC_FORGOT_OK,
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      message: GENERIC_FORGOT_OK,
+    },
   };
-
-  if (isDevAuthExtras() && (recoveryUrl || otp)) {
-    body.dev = {
-      recoveryUrl,
-      otp,
-      hint: "Local only — use the code or open the reset link. Production sends email only.",
-    };
-  }
-
-  return { status: 200, body };
 }
 
 export async function resendConfirmation(email, ip) {

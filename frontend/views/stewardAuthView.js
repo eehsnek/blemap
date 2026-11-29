@@ -183,12 +183,20 @@ export function mount(container) {
       if (!result.ok) {
         return msg(result.data.error || "Could not send reset instructions.", true);
       }
-      saveResetPrefill({
-        email,
-        otp: result.data.dev?.otp || "",
-        local: Boolean(result.data.dev?.otp),
-      });
-      navigate("reset-password");
+      saveResetPrefill({ email });
+      msg(
+        result.data.message ||
+          "If an account exists, we sent a reset email. Open the link in that message (check spam)."
+      );
+      if (!container.querySelector("#steward-goto-reset")) {
+        const next = document.createElement("button");
+        next.type = "button";
+        next.id = "steward-goto-reset";
+        next.className = "auth-link-btn";
+        next.textContent = "I have a reset code →";
+        next.addEventListener("click", () => navigate("reset-password"));
+        forms.appendChild(next);
+      }
     };
 
     container.querySelector("#steward-forgot-send")?.addEventListener("click", send);
