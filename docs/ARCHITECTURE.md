@@ -42,16 +42,17 @@ flowchart LR
 3. `POST /api/submit/confirm` — persists case as **pending** (or merges duplicate).
 4. Community `POST /api/cases/:id/confirm` — after 5 confirmations → **published** on matrix.
 
-### Prospector
+### Prospector (community)
 
-1. `GET /api/cases?view=prospector` — unclaimed published cases sorted by **gap score**.
-2. Claim → propose solutions → accept → mark solved.
+1. `POST /api/research/search` — signed-in user searches Hacker News and Reddit for a **query** (rate-limited). This is not firehose ingest. Reddit official JSON often 403s from servers; search retries then uses the PullPush archive.
+2. `POST /api/research/promote` — promote one result into a pending case (or merge a duplicate).
+3. `GET /api/cases?view=prospector` — unclaimed published cases sorted by **gap score**, filterable by desk (`domain` / `discipline`). Watch or pursue; post a named **expert opinion** (`POST /api/cases/:id/opinion`). Gap closes only for org `already_served` briefs or a recorded outcome — not amateur solves.
 
-### Scrape (automation)
+### Scrape (steward / cron)
 
-1. Cron or manual `POST /api/scrape/run` (secured with `CRON_SECRET` or signed-in user).
-2. [`backend/ingestion/runScrapeJob.js`](../backend/ingestion/runScrapeJob.js) → **Hacker News** (default, free) and optional Reddit → [`promoteSignal`](../backend/ingestion/promoteSignal.js) → Gemini/heuristic → precase row + case (`SCRAPE_PUBLISH_MODE` defaults to `pending`; set `auto` to publish immediately).
-3. `GET /api/ingestion/status` — last `scrape_runs` summary.
+1. Cron or Archive Steward `POST /api/scrape/run` (or `/api/admin/scrape/run`). Requires `CRON_SECRET` or admin JWT — not community users.
+2. [`backend/ingestion/runScrapeJob.js`](../backend/ingestion/runScrapeJob.js) → latest Hacker News (and Reddit if OAuth) → [`promoteSignal`](../backend/ingestion/promoteSignal.js) → pending cases by default (`SCRAPE_PUBLISH_MODE`).
+3. Steward UI: Archive desk → **Scraping**. `GET /api/ingestion/status` — last `scrape_runs` summary.
 
 ### Live updates
 
@@ -71,7 +72,8 @@ flowchart LR
 - Scraped cases default to **pending** until community confirmations (`SCRAPE_PUBLISH_MODE=pending`).
 - Claim uses atomic `UPDATE … WHERE claimed_by IS NULL` (409 on race).
 - Admin moderation: `roles.name=admin` + `/api/admin/*` (hide = `archived`).
-- Scrape HTTP requires `CRON_SECRET` or signed-in user (never open).
+- Firehose scrape HTTP requires `CRON_SECRET` or Archive Steward (never community).
+- Query research (`/api/research/*`) requires a signed-in community JWT and is rate-limited.
 - RLS on Supabase per `database/migrations/002_intelligence.sql`.
 - `case_events` migration: `database/migrations/005_case_events.sql`.
 - Runtime: Main SPA only — see [`docs/RUNTIME.md`](RUNTIME.md).

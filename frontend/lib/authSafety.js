@@ -102,11 +102,6 @@ export async function applySession(supabase, tokens) {
   return { error: error?.message || null };
 }
 
-export function formatRetry(ms) {
-  const mins = Math.max(1, Math.ceil(Number(ms || 0) / 60000));
-  return `${mins} minute${mins === 1 ? "" : "s"}`;
-}
-
 const RESET_PREFILL_KEY = "blemap-reset-prefill";
 
 export function saveResetPrefill({ email = "", otp = "", local = false } = {}) {
@@ -140,5 +135,25 @@ export function clearResetPrefill() {
     sessionStorage.removeItem(RESET_PREFILL_KEY);
   } catch {
     /* ignore */
+  }
+}
+
+const AUTH_HINT_KEY = "blemap-auth-hint";
+
+export function setAuthHint(kind) {
+  try {
+    sessionStorage.setItem(AUTH_HINT_KEY, kind);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function takeAuthHint() {
+  try {
+    const value = sessionStorage.getItem(AUTH_HINT_KEY);
+    if (value) sessionStorage.removeItem(AUTH_HINT_KEY);
+    return value;
+  } catch {
+    return null;
   }
 }

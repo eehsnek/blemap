@@ -4,16 +4,6 @@
   padding: 12px;
 }
 
-.btn-primary {
-  background: linear-gradient(135deg, #ffb779, #cd7f32);
-  color: #13100d;
-  font-weight: 600;
-  padding: 0.5rem 1rem;
-  border-radius: 8px;
-  border: none;
-  cursor: pointer;
-}
-
 .btn-primary:hover {
   filter: brightness(1.08);
 }
@@ -21,16 +11,6 @@
 .btn-primary:disabled {
   opacity: 0.5;
   cursor: not-allowed;
-}
-
-.btn-secondary {
-  background: rgba(67, 226, 210, 0.15);
-  color: #43e2d2;
-  font-weight: 600;
-  padding: 0.5rem 1rem;
-  border-radius: 8px;
-  border: none;
-  cursor: pointer;
 }
 
 .btn-ghost {

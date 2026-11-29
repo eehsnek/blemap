@@ -9,7 +9,6 @@ import {
   clearRoute,
   setPageTitle,
   isPublicAuthRoute,
-  isCommunityRoute,
 } from "./router.js";
 import * as authView from "./views/authView.js";
 import * as stewardAuthView from "./views/stewardAuthView.js";
@@ -18,7 +17,10 @@ import {
   captureRecoveryFromUrl,
   isPasswordRecoveryPending,
   clearPasswordRecovery,
+  setAuthHint,
 } from "./lib/authSafety.js";
+import { matchLoginWorkspace } from "./lib/authWorkspace.js";
+import { initialsFromName } from "./util.js";
 
 const bootScreen = document.getElementById("boot-screen");
 const authScreen = document.getElementById("auth-screen");
@@ -42,6 +44,8 @@ const VIEW_LOADERS = {
   submit: () => import("./views/submitView.js"),
   matrix: () => import("./views/matrixView.js"),
   prospector: () => import("./views/prospectorView.js"),
+  profile: () => import("./views/profileView.js"),
+  settings: () => import("./views/settingsView.js"),
   admin: () => import("./views/adminView.js"),
   case: () => import("./views/caseView.js"),
 };
@@ -108,15 +112,20 @@ async function updateAuthStatus() {
   const {
     data: { user },
   } = await supabase.auth.getUser();
-  if (authStatus && user) {
-    authStatus.textContent = `Signed in as ${user.email}`;
-  }
+  let label = user?.email || "Signed in";
   try {
     const me = await apiFetch("/me");
     isAdmin = Boolean(me?.isAdmin);
+    label = me?.username || me?.email || label;
   } catch {
     isAdmin = false;
   }
+  if (authStatus) {
+    authStatus.textContent = label;
+    authStatus.title = user?.email || label;
+  }
+  const avatar = document.getElementById("account-avatar");
+  if (avatar) avatar.textContent = initialsFromName(label);
   updateAdminBadge();
 }
 
@@ -126,16 +135,22 @@ async function updateHealthBadge() {
     const res = await fetch("/health");
     const h = await res.json();
     const store = h.store || "?";
-    const sb = h.supabase?.configured ? "supabase" : "no-auth-cfg";
+    const connected = Boolean(h.supabase?.configured) && store === "supabase" && h.ok;
     const gem = h.gemini?.status || (h.gemini?.configured ? "gemini" : "no-gemini");
-    healthBadge.textContent = `${store} · ${sb}`;
+    healthBadge.textContent = connected
+      ? "Supabase connected"
+      : store === "memory"
+        ? "Env: local memory"
+        : "Store disconnected";
     healthBadge.title = `store=${store}; supabase.configured=${h.supabase?.configured}; gemini=${gem}; ok=${h.ok}`;
-    healthBadge.dataset.ok = h.ok ? "1" : "0";
+    healthBadge.dataset.ok = connected ? "1" : "0";
+    healthBadge.classList.toggle("health-badge--ok", connected);
     healthBadge.classList.toggle("health-badge--warn", !h.ok || store === "memory");
   } catch {
-    healthBadge.textContent = "health offline";
+    healthBadge.textContent = "Store disconnected";
     healthBadge.dataset.ok = "0";
     healthBadge.classList.add("health-badge--warn");
+    healthBadge.classList.remove("health-badge--ok");
   }
 }
 
@@ -168,12 +183,6 @@ async function renderRoute(route) {
 
   if (route.name === "admin" && !isAdmin) {
     navigate("home");
-    return;
-  }
-
-  // Stewards use an ops desk — not the community matrix / submit flows
-  if (isAdmin && isCommunityRoute(route.name)) {
-    navigate("admin");
     return;
   }
 
@@ -210,10 +219,8 @@ async function renderRoute(route) {
       viewCleanup = await view.mount(mainContent, {
         section: route.params?.section || "queue",
       });
-    } else if (route.name === "home") {
-      viewCleanup = await view.mount(mainContent);
     } else {
-      viewCleanup = view.mount(mainContent);
+      viewCleanup = await view.mount(mainContent);
     }
     document.getElementById("js-error").style.display = "none";
   } catch (err) {
@@ -252,6 +259,21 @@ async function requireSession() {
 
 let stopRealtimeFn = null;
 
+async function rejectWrongWorkspace(hint, { steward = false } = {}) {
+  setAuthHint(hint);
+  isAuthenticated = false;
+  isAdmin = false;
+  updateAdminBadge();
+  stopRealtime();
+  stopRealtimeFn = null;
+  try {
+    await supabase.auth.signOut();
+  } catch {
+    /* ignore */
+  }
+  exitToAuth({ steward });
+}
+
 async function enterAuthenticatedApp({
   forceHome = false,
   forceAdmin = false,
@@ -261,9 +283,21 @@ async function enterAuthenticatedApp({
     authView.syncAuthPanel("reset-password");
     return;
   }
-  isAuthenticated = true;
-  showAppOnly();
+
   await updateAuthStatus();
+
+  const intended = forceAdmin ? "steward" : forceHome ? "community" : null;
+  if (intended) {
+    const match = matchLoginWorkspace({ intended, isAdmin });
+    if (!match.ok) {
+      await rejectWrongWorkspace(match.hint, {
+        steward: intended === "steward",
+      });
+      return;
+    }
+  }
+
+  isAuthenticated = true;
   updateHealthBadge();
   stopRealtimeFn?.();
   stopRealtimeFn = startRealtime();
@@ -272,21 +306,26 @@ async function enterAuthenticatedApp({
   const stored = pendingReturnRoute;
   pendingReturnRoute = null;
 
-  if (isAdmin) {
+  if (forceAdmin || (isAdmin && stored?.name === "admin")) {
     const section =
-      hashRoute?.name === "admin" ? hashRoute.params?.section : undefined;
+      hashRoute?.name === "admin"
+        ? hashRoute.params?.section
+        : stored?.name === "admin"
+          ? stored.params?.section
+          : undefined;
     startAppRouter({
       name: "admin",
       params: section ? { section } : {},
     });
   } else if (forceHome) {
     startAppRouter({ name: "home", params: {} });
-  } else if (stored && stored.name !== "steward-login") {
+  } else if (stored && stored.name !== "steward-login" && stored.name !== "admin") {
     startAppRouter(stored);
   } else if (
     hashRoute &&
     !isPublicAuthRoute(hashRoute.name) &&
-    hashRoute.name !== "steward-login"
+    hashRoute.name !== "steward-login" &&
+    hashRoute.name !== "admin"
   ) {
     startAppRouter(hashRoute);
   } else {
@@ -296,11 +335,56 @@ async function enterAuthenticatedApp({
   await handleRouteChange(parseRoute());
 }
 
+async function handleSignOut() {
+  const wasAdminDesk = parseRoute().name === "admin";
+  closeAccountMenu();
+  await supabase.auth.signOut();
+  exitToAuth({ steward: wasAdminDesk });
+}
+
+function closeAccountMenu() {
+  const menu = document.getElementById("account-menu");
+  const chip = document.getElementById("account-chip");
+  menu?.classList.add("hidden");
+  chip?.setAttribute("aria-expanded", "false");
+}
+
+function wireAccountMenu() {
+  const chip = document.getElementById("account-chip");
+  const menu = document.getElementById("account-menu");
+  const wrap = document.getElementById("account-chip-wrap");
+  if (!chip || !menu || chip.dataset.wired === "1") return;
+  chip.dataset.wired = "1";
+
+  chip.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const willOpen = menu.classList.contains("hidden");
+    menu.classList.toggle("hidden", !willOpen);
+    chip.setAttribute("aria-expanded", willOpen ? "true" : "false");
+  });
+
+  menu.querySelectorAll("[data-account-route]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      closeAccountMenu();
+      navigate(btn.dataset.accountRoute);
+    });
+  });
+  document.getElementById("account-signout")?.addEventListener("click", () => {
+    void handleSignOut();
+  });
+
+  document.addEventListener("click", (e) => {
+    if (wrap && !wrap.contains(e.target)) closeAccountMenu();
+  });
+}
+
 function exitToAuth({ steward = false } = {}) {
   isAuthenticated = false;
   isAdmin = false;
   updateAdminBadge();
   authMounted = false;
+  stewardAuthMounted = false;
   stopRealtime();
   stopRealtimeFn = null;
   viewCleanup?.();
@@ -321,12 +405,13 @@ async function handleRouteChange(route) {
     const session = await requireSession();
     if (session) {
       await updateAuthStatus();
-      if (isAdmin) {
+      const match = matchLoginWorkspace({ intended: "steward", isAdmin });
+      if (match.ok) {
         await enterAuthenticatedApp({ forceAdmin: true });
         return;
       }
-      // Clear non-steward session so the desk login is exclusive
-      await supabase.auth.signOut();
+      await rejectWrongWorkspace(match.hint, { steward: true });
+      return;
     }
     showStewardAuthOnly();
     return;
@@ -346,6 +431,15 @@ async function handleRouteChange(route) {
     }
     const session = await requireSession();
     if (session && route.name !== "forgot-password") {
+      await updateAuthStatus();
+      const match = matchLoginWorkspace({
+        intended: "community",
+        isAdmin,
+      });
+      if (!match.ok) {
+        await rejectWrongWorkspace(match.hint);
+        return;
+      }
       await enterAuthenticatedApp({ forceHome: true });
       return;
     }
@@ -384,7 +478,7 @@ async function init() {
   const openSteward = initial.name === "steward-login";
   const recovery = isPasswordRecoveryPending() || initial.name === "reset-password";
 
-  supabase.auth.onAuthStateChange((event, session) => {
+  supabase.auth.onAuthStateChange((event) => {
     if (event === "PASSWORD_RECOVERY") {
       try {
         sessionStorage.setItem("blemap-password-recovery", "1");
@@ -395,19 +489,8 @@ async function init() {
       authView.syncAuthPanel("reset-password");
       return;
     }
-    if (session) {
-      if (isPasswordRecoveryPending()) return;
-      if (!isAuthenticated) {
-        const stewardIntent =
-          parseRoute().name === "steward-login" ||
-          document.getElementById("steward-auth-screen")?.style.display ===
-            "block";
-        void enterAuthenticatedApp({
-          forceHome: !stewardIntent,
-          forceAdmin: stewardIntent,
-        });
-      }
-    } else if (isAuthenticated) {
+    // Do not auto-enter on SIGNED_IN — login views check admin vs community first.
+    if (event === "SIGNED_OUT" && isAuthenticated) {
       const steward =
         parseRoute().name === "steward-login" ||
         parseRoute().name === "admin";
@@ -449,11 +532,10 @@ async function init() {
       clearPasswordRecovery();
       void enterAuthenticatedApp({ forceAdmin: true });
     });
-    document.getElementById("signout-btn")?.addEventListener("click", async () => {
-      const wasAdminDesk = parseRoute().name === "admin";
-      await supabase.auth.signOut();
-      exitToAuth({ steward: wasAdminDesk });
+    document.getElementById("signout-btn")?.addEventListener("click", () => {
+      void handleSignOut();
     });
+    wireAccountMenu();
     return;
   }
 
@@ -463,15 +545,24 @@ async function init() {
     showAuthOnly();
     authView.syncAuthPanel("reset-password");
   } else if (session) {
-    if (openSteward) {
-      await updateAuthStatus();
-      if (isAdmin) {
+    await updateAuthStatus();
+    if (openSteward || initial.name === "admin") {
+      const match = matchLoginWorkspace({ intended: "steward", isAdmin });
+      if (match.ok) {
         await enterAuthenticatedApp({ forceAdmin: true });
       } else {
-        showStewardAuthOnly();
+        await rejectWrongWorkspace(match.hint, { steward: openSteward });
       }
     } else {
-      await enterAuthenticatedApp({ forceHome: !window.location.hash });
+      const match = matchLoginWorkspace({
+        intended: "community",
+        isAdmin,
+      });
+      if (!match.ok) {
+        await rejectWrongWorkspace(match.hint);
+      } else {
+        await enterAuthenticatedApp({ forceHome: true });
+      }
     }
   }
 
@@ -485,11 +576,10 @@ async function init() {
     void enterAuthenticatedApp({ forceAdmin: true });
   });
 
-  document.getElementById("signout-btn")?.addEventListener("click", async () => {
-    const wasAdminDesk = parseRoute().name === "admin";
-    await supabase.auth.signOut();
-    exitToAuth({ steward: wasAdminDesk });
+  document.getElementById("signout-btn")?.addEventListener("click", () => {
+    void handleSignOut();
   });
+  wireAccountMenu();
 
   window.addEventListener("hashchange", () => {
     if (

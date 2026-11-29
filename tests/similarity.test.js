@@ -1,8 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { cosineSimilarity, parseEmbedding } from "../backend/lib/similarity.js";
-import { findSimilarCases } from "../backend/services/caseSimilarity.js";
-import { duplicateFromMatches } from "../backend/services/caseSimilarity.js";
+import { classifyMatches, findSimilarCases } from "../backend/services/caseSimilarity.js";
 
 test("cosineSimilarity is 1 for identical vectors", () => {
   assert.equal(cosineSimilarity([1, 0, 0], [1, 0, 0]), 1);
@@ -32,8 +31,8 @@ test("findSimilarCases falls back to candidates when RPC unavailable", async () 
   assert.ok(matches[0].similarity > 0.9);
 });
 
-test("duplicateFromMatches marks top hit above merge threshold", () => {
-  const dup = duplicateFromMatches(
+test("classifyMatches marks top hit above merge threshold", () => {
+  const dup = classifyMatches(
     [{ id: "x", topic: "T", summary: "S", status: "published", similarity: 0.9 }],
     []
   );
@@ -41,8 +40,7 @@ test("duplicateFromMatches marks top hit above merge threshold", () => {
   assert.equal(dup.duplicateCaseId, "x");
 });
 
-test("classifyMatches suggests but does not auto-merge below threshold", async () => {
-  const { classifyMatches } = await import("../backend/services/caseSimilarity.js");
+test("classifyMatches suggests but does not auto-merge below threshold", () => {
   const result = classifyMatches(
     [{ id: "y", topic: "Y", summary: "S", status: "published", similarity: 0.55 }],
     []

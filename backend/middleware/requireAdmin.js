@@ -23,22 +23,48 @@ function adminAllowlist() {
  * Prefer profiles.roles.name = 'admin'. Fallback: BLEMAP_ADMIN_USER_IDS allowlist
  * (for memory-store / bootstrap). Stewards can promote others via /api/admin/users.
  */
-export async function isAdminUser(userId) {
-  if (!userId) return false;
-  if (adminAllowlist().includes(userId)) return true;
-
+export async function getProfileMeta(userId) {
+  if (!userId) return { username: null, role: "user" };
+  const allowlisted = adminAllowlist().includes(userId);
   const client = getServiceClient();
-  if (!client) return false;
+  if (!client) {
+    return { username: null, role: allowlisted ? "admin" : "user" };
+  }
 
-  const { data, error } = await client
+  let { data, error } = await client
     .from("profiles")
-    .select("role_id, roles(name)")
+    .select(
+      "username, role_id, organization, title, years_experience, expertise_domain, public_profile_url, roles(name)"
+    )
     .eq("id", userId)
     .maybeSingle();
+  if (error) {
+    ({ data, error } = await client
+      .from("profiles")
+      .select("username, role_id, roles(name)")
+      .eq("id", userId)
+      .maybeSingle());
+  }
 
-  if (error || !data) return false;
-  const roleName = data.roles?.name;
-  return roleName === "admin";
+  if (error || !data) {
+    return { username: null, role: allowlisted ? "admin" : "user" };
+  }
+  const roleName = data.roles?.name || "user";
+  return {
+    username: data.username || null,
+    role: allowlisted ? "admin" : roleName,
+    organization: data.organization || null,
+    title: data.title || null,
+    years_experience: data.years_experience ?? null,
+    expertise_domain: data.expertise_domain || null,
+    public_profile_url: data.public_profile_url || null,
+  };
+}
+
+export async function isAdminUser(userId) {
+  if (!userId) return false;
+  const meta = await getProfileMeta(userId);
+  return meta.role === "admin";
 }
 
 export async function requireAdmin(req, res, next) {

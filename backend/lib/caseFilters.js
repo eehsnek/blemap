@@ -1,3 +1,5 @@
+import { caseMatchesDesk } from "../../shared/taxonomy.js";
+
 /**
  * Apply query filters to enriched case rows.
  * @param {object[]} rows
@@ -16,8 +18,14 @@ export function applyCaseFilters(rows, filters = {}) {
   }
 
   if (filters.domain) {
+    out = out.filter((c) => caseMatchesDesk(c, filters.domain));
+  }
+
+  if (filters.discipline) {
     out = out.filter(
-      (c) => (c.domain || "general").toLowerCase() === filters.domain.toLowerCase()
+      (c) =>
+        String(c.discipline || "").toLowerCase() ===
+        String(filters.discipline).toLowerCase()
     );
   }
 
@@ -57,6 +65,7 @@ export function parseCaseFilters(query = {}) {
   return {
     q: query.q || null,
     domain: query.domain || null,
+    discipline: query.discipline || null,
     lifecycle_state: query.lifecycle_state || null,
     status: query.status || null,
     source: query.source || null,

@@ -1,5 +1,31 @@
 const LS_INGEST = "blemap:lastSeenIngestAt";
 const LS_HIGH_GAP = "blemap:lastSeenHighGap";
+const LS_PREFS = "blemap:notify-prefs";
+
+export function getNotifyPrefs() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(LS_PREFS) || "{}");
+    return {
+      ingest: parsed.ingest !== false,
+      highGap: parsed.highGap !== false,
+    };
+  } catch {
+    return { ingest: true, highGap: true };
+  }
+}
+
+export function setNotifyPrefs(prefs) {
+  const next = {
+    ingest: prefs.ingest !== false,
+    highGap: prefs.highGap !== false,
+  };
+  try {
+    localStorage.setItem(LS_PREFS, JSON.stringify(next));
+  } catch {
+    /* ignore */
+  }
+  return next;
+}
 
 let toastContainer = null;
 
@@ -40,6 +66,7 @@ export function showToast(message, { duration = 5000, action } = {}) {
 }
 
 export function checkIngestNotification(lastRun) {
+  if (!getNotifyPrefs().ingest) return;
   if (!lastRun?.finished_at) return;
   const finished = new Date(lastRun.finished_at).getTime();
   const lastSeen = Number(localStorage.getItem(LS_INGEST) || 0);
@@ -60,6 +87,7 @@ export function checkIngestNotification(lastRun) {
 }
 
 export function checkHighGapNotification(cases, threshold = 70) {
+  if (!getNotifyPrefs().highGap) return;
   const highGap = cases.filter(
     (c) => (c.gap_score ?? 0) >= threshold && !c.claimed_by
   );

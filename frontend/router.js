@@ -5,6 +5,8 @@ const ROUTE_TITLES = {
   submit: "Submit",
   matrix: "Matrix",
   prospector: "Prospector",
+  profile: "Profile",
+  settings: "Settings",
   admin: "Archive Steward",
   "steward-login": "Steward Sign-In",
   case: "Case",
@@ -27,6 +29,8 @@ const COMMUNITY_ROUTES = new Set([
   "submit",
   "matrix",
   "prospector",
+  "profile",
+  "settings",
 ]);
 
 export function parseRoute() {
@@ -38,7 +42,7 @@ export function parseRoute() {
   if (name === "case" && parts[1]) params.id = parts[1];
   if (name === "admin" && parts[1]) {
     const section = parts[1];
-    if (["queue", "users", "scrape"].includes(section)) {
+    if (["queue", "users", "scrape", "expertise"].includes(section)) {
       params.section = section;
     }
   }
@@ -48,6 +52,8 @@ export function parseRoute() {
     "submit",
     "matrix",
     "prospector",
+    "profile",
+    "settings",
     "admin",
     "steward-login",
     "case",

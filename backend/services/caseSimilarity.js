@@ -161,8 +161,3 @@ export function classifyMatches(matches, existingCases = []) {
     matchSource: "embedding_suggest",
   };
 }
-
-/** @deprecated use classifyMatches */
-export function duplicateFromMatches(matches, existingCases = []) {
-  return classifyMatches(matches, existingCases);
-}

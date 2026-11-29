@@ -13,11 +13,15 @@ test("applyCaseFilters filters by q and domain", () => {
   assert.equal(filtered[0].topic, "Housing dispute");
 });
 
-test("memory store listCases respects domain filter", async () => {
+test("memory store listCases respects domain filter including secondary desk", async () => {
   const store = createMemoryStore();
   const lawOnly = await store.listCases(null, { filters: { domain: "law" } });
-  assert.ok(lawOnly.every((c) => c.domain === "law"));
   assert.ok(lawOnly.length >= 1);
+  assert.ok(
+    lawOnly.every(
+      (c) => c.domain === "law" || c.domain_secondary === "law"
+    )
+  );
 });
 
 test("pagination limit works", () => {

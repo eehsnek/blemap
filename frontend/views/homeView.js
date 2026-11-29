@@ -1,9 +1,12 @@
 import { supabase } from "../supabaseClient.js";
 import { apiFetch } from "../api.js";
 import { navigate } from "../router.js";
-import { escapeHtml } from "../util.js";
+import { escapeHtml, relativeTime } from "../util.js";
 import { emitDataChanged, onDataChanged, debounce } from "../lib/events.js";
 import { mountCaseFilters, filtersToQuery } from "../components/caseFilters.js";
+import { digestHomeActivity, homeActivityLabel } from "../lib/homeActivity.js";
+import { groupCasesByDomain } from "/shared/taxonomy.js";
+import { readDesk, onDeskChanged } from "../lib/deskPref.js";
 
 async function getUserWithTimeout(ms = 3000) {
   try {
@@ -20,8 +23,10 @@ async function getUserWithTimeout(ms = 3000) {
 }
 
 let currentUser = null;
-let currentFilters = {};
+let currentFilters = { domain: readDesk() || null };
 let viewMode = "cards";
+let filterBar = null;
+let loadCasesGen = 0;
 
 export async function mount(container) {
   const user = await getUserWithTimeout();
@@ -31,17 +36,17 @@ export async function mount(container) {
   container.innerHTML = `
     <div>
       <div id="welcome-banner" class="onboarding-card mb-8">
-        <p class="text-sm uppercase tracking-wide text-[#43e2d2] mb-1">Living Archive</p>
+        <p class="text-sm uppercase tracking-wide text-[#43e2d2] mb-1">Opportunity desk</p>
         <h1 class="text-2xl md:text-3xl font-bold text-[#ffb779] mb-2">Welcome back, ${escapeHtml(firstName)}</h1>
         <p class="text-[#e5e2e1]/70 text-sm max-w-2xl">
-          Start on Home to review cases, submit new problems, then explore the Matrix once cases are published.
+          Watch clusters and add expert opinion from the desk in the rail. Amateur fixes do not close a gap.
         </p>
       </div>
       <section id="activity-strip" class="activity-strip mb-6 hidden"></section>
       <section id="metrics-row" class="metrics-row mb-8 hidden"></section>
       <section class="mb-10">
         <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
-          <h2 class="text-xl font-semibold text-[#ffb779]">Your cases</h2>
+          <h2 class="text-xl font-semibold text-[#ffb779]">Clusters</h2>
           <div class="flex gap-2">
             <button type="button" id="view-cards" class="btn-ghost text-sm view-toggle view-toggle--active">Cards</button>
             <button type="button" id="view-table" class="btn-ghost text-sm view-toggle">Table</button>
@@ -49,10 +54,6 @@ export async function mount(container) {
         </div>
         <div id="home-filters" class="mb-4"></div>
         <div id="cases" class="grid gap-4 md:grid-cols-2 xl:grid-cols-3"></div>
-      </section>
-      <section>
-        <h2 class="text-xl font-semibold mb-4 text-[#43e2d2]">Pre-Case feed</h2>
-        <ul id="reddit-feed" class="space-y-3 text-[#e5e2e1]/80"></ul>
       </section>
     </div>
   `;
@@ -72,62 +73,47 @@ export async function mount(container) {
     loadCases(user);
   });
 
-  const filterCleanup = mountCaseFilters(document.getElementById("home-filters"), {
+  filterBar = mountCaseFilters(document.getElementById("home-filters"), {
+    hideDomain: true,
     onChange: (filters) => {
-      currentFilters = filters;
+      currentFilters = { ...filters, domain: readDesk() || null };
       loadCases(user);
     },
   });
 
   const refresh = debounce(() => {
-    loadPreCases();
     loadCases(user);
     loadActivity();
     loadMetrics();
   }, 300);
 
-  await loadPreCases();
   await loadCases(user);
   await loadActivity();
   await loadMetrics();
 
   const unsubData = onDataChanged(refresh);
+  const unsubDesk = onDeskChanged((desk) => {
+    const next = desk || null;
+    if ((currentFilters.domain || null) === next) return;
+    currentFilters = { ...currentFilters, domain: next };
+    loadCases(user);
+  });
 
   return () => {
     unsubData();
-    filterCleanup?.();
+    unsubDesk();
+    filterBar?.();
+    filterBar = null;
   };
-}
-
-function activityLabel(item) {
-  if (item.type === "scrape") {
-    return `Ingest: ${item.promoted ?? 0} promoted of ${item.scraped ?? 0} fetched`;
-  }
-  if (item.type === "case") {
-    return `New case: ${item.topic}`;
-  }
-  const labels = {
-    submitted: "Submitted",
-    confirmed: "Validated",
-    published: "Published to matrix",
-    pain_added: "Pain vote added",
-    claimed: "Case claimed",
-    solve_added: "Solution proposed",
-    solve_accepted: "Solution accepted",
-    marked_solved: "Marked solved",
-    merged_signal: "Signal merged",
-  };
-  const label = labels[item.event_type] ?? item.event_type;
-  const topic = item.topic ?? item.metadata?.topic;
-  return topic ? `${label}: ${topic}` : label;
 }
 
 async function loadActivity() {
   const strip = document.getElementById("activity-strip");
   if (!strip) return;
   try {
-    const { items } = await apiFetch("/activity/recent?limit=5");
-    if (!items?.length) {
+    const { items } = await apiFetch("/activity/recent?limit=24");
+    const digested = digestHomeActivity(items || [], currentUser?.id).slice(0, 5);
+    if (!digested.length) {
       strip.classList.add("hidden");
       return;
     }
@@ -135,15 +121,22 @@ async function loadActivity() {
     strip.innerHTML = `
       <p class="activity-strip__title">Living Archive activity</p>
       <ul class="activity-strip__list">
-        ${items
-          .map(
-            (item) => `
-          <li class="activity-strip__item">
-            <span class="activity-strip__dot"></span>
-            ${escapeHtml(activityLabel(item))}
-            ${item.case_id ? `<button type="button" class="activity-strip__link" data-case="${escapeHtml(item.case_id)}">View</button>` : ""}
-          </li>`
-          )
+        ${digested
+          .map((item) => {
+            const label = escapeHtml(homeActivityLabel(item));
+            const time = escapeHtml(relativeTime(item.created_at));
+            const you = item.mine ? " activity-strip__item--you" : "";
+            const inner = `
+              <span class="activity-strip__dot" aria-hidden="true"></span>
+              <span class="activity-strip__text">${label}</span>
+              <span class="activity-strip__time">${time}</span>`;
+            if (!item.case_id) {
+              return `<li class="activity-strip__item${you}">${inner}</li>`;
+            }
+            return `<li>
+              <button type="button" class="activity-strip__item${you}" data-case="${escapeHtml(item.case_id)}">${inner}</button>
+            </li>`;
+          })
           .join("")}
       </ul>`;
     strip.querySelectorAll("[data-case]").forEach((btn) => {
@@ -163,60 +156,42 @@ async function loadMetrics() {
     row.classList.remove("hidden");
     row.innerHTML = `
       <div class="metrics-row__inner">
-        <span class="metrics-pill">${m.totals?.published ?? 0} published</span>
-        <span class="metrics-pill">${m.totals?.pending ?? 0} pending</span>
-        <span class="metrics-pill">${m.totals?.newToday ?? 0} new today</span>
+        <button type="button" class="metrics-pill" data-filter-status="published">${m.totals?.published ?? 0} published</button>
+        <button type="button" class="metrics-pill" data-filter-status="pending">${m.totals?.pending ?? 0} pending</button>
+        <span class="metrics-pill metrics-pill--static">${m.totals?.newToday ?? 0} new today</span>
         ${Object.entries(domains)
           .slice(0, 4)
-          .map(([d, n]) => `<span class="metrics-pill metrics-pill--domain">${escapeHtml(d)}: ${n}</span>`)
+          .map(
+            ([d, n]) =>
+              `<button type="button" class="metrics-pill metrics-pill--domain" data-filter-domain="${escapeHtml(d)}">${escapeHtml(d)}: ${n}</button>`
+          )
           .join("")}
       </div>`;
+    row.querySelectorAll("[data-filter-status]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        filterBar?.setFilters?.({ status: btn.dataset.filterStatus, domain: "" });
+      });
+    });
+    row.querySelectorAll("[data-filter-domain]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        filterBar?.setFilters?.({ domain: btn.dataset.filterDomain, status: "" });
+      });
+    });
   } catch {
     row.classList.add("hidden");
   }
 }
 
-function precaseStatusLabel(status) {
-  const labels = {
-    pending: "Awaiting AI",
-    promoted: "On matrix",
-    rejected: "Rejected",
-    duplicate: "Merged",
-    skipped: "Skipped",
-  };
-  return labels[status] || status || "Signal";
+function quadrantLabel(value) {
+  return String(value || "").replace(/_/g, " ");
 }
 
-async function loadPreCases() {
-  const feed = document.getElementById("reddit-feed");
-  if (!feed) return;
-  try {
-    const json = await apiFetch("/test");
-    const rows = json.inserted ?? [];
-    if (!rows.length) {
-      feed.innerHTML = `<li class="text-[#e5e2e1]/50">No ingested signals yet. Run a scrape from Prospector.</li>`;
-      return;
-    }
-    feed.innerHTML = rows
-      .map((post) => {
-        const path = post.permalink || "";
-        const href = path.startsWith("http")
-          ? path
-          : `https://reddit.com${path}`;
-        const status = precaseStatusLabel(post.ai_status);
-        const reason = post.rejection_reason
-          ? ` — ${escapeHtml(post.rejection_reason)}`
-          : "";
-        return `<li class="flex flex-wrap gap-2 items-baseline">
-          <span class="text-xs uppercase tracking-wide text-[#43e2d2]/80">${escapeHtml(status)}</span>
-          <a class="text-[#43e2d2] hover:underline" href="${escapeHtml(href)}" target="_blank" rel="noopener">${escapeHtml(post.title)}</a>
-          ${reason ? `<span class="text-[#e5e2e1]/45 text-xs">${reason}</span>` : ""}
-        </li>`;
-      })
-      .join("");
-  } catch {
-    feed.innerHTML = `<li class="text-[#e5e2e1]/50">Pre-case feed unavailable.</li>`;
-  }
+function confirmSegments(count, required) {
+  const n = Math.max(1, Number(required) || 5);
+  const filled = Math.min(n, Number(count) || 0);
+  return Array.from({ length: n }, (_, i) =>
+    `<span class="confirm-seg${i < filled ? " is-on" : ""}"></span>`
+  ).join("");
 }
 
 function renderCard(c, user) {
@@ -225,6 +200,7 @@ function renderCard(c, user) {
   const claimed = user?.id && c.claimed_by === user.id;
   const mergeCount = Array.isArray(c.permalinks) ? c.permalinks.length : 0;
   const canValidate = Boolean(user?.id) && isPending && !c.user_confirmed;
+  const required = c.confirmations_required ?? 5;
 
   card.className = `rounded p-4 text-white cursor-pointer transition ${
     c.lifecycle_state === "green"
@@ -237,25 +213,34 @@ function renderCard(c, user) {
   card.innerHTML = `
     <div class="flex justify-between gap-2">
       <h2 class="text-lg font-bold">${escapeHtml(c.topic)}</h2>
-      <span class="text-[#43e2d2] font-mono text-sm shrink-0">Gap ${c.gap_score ?? "—"}</span>
+    </div>
+    <div class="case-badges">
+      ${c.desk_line ? `<span class="badge badge--primary">${escapeHtml(c.desk_line)}</span>` : ""}
+      <span class="badge badge--score">Gap ${c.gap_score ?? "—"}</span>
+      ${
+        !isPending && c.matrix_quadrant
+          ? `<span class="badge badge--score">${escapeHtml(quadrantLabel(c.matrix_quadrant))}</span>`
+          : ""
+      }
     </div>
     <p class="text-[#e5e2e1]/75 text-sm mt-1">${escapeHtml(c.summary)}</p>
-    <p class="text-xs text-[#e5e2e1]/45 mt-2">Source · ${escapeHtml(c.source || "user")}${c.domain ? ` · ${escapeHtml(c.domain)}` : ""}</p>
-    ${c.disclaimer ? `<p class="text-xs text-[#43e2d2]/70 mt-2">${escapeHtml(c.disclaimer)}</p>` : ""}
+    <p class="text-xs text-[#e5e2e1]/45 mt-2">Source · ${escapeHtml(c.source || "user")}</p>
+    ${c.disclaimer ? `<p class="badge badge--warn mt-2">${escapeHtml(c.disclaimer)}</p>` : ""}
     ${isPending ? `
       <div class="mt-3">
-        <div class="progress-bar"><div class="progress-bar__fill" style="width:${c.publish_progress ?? 0}%"></div></div>
-        <p class="text-xs text-[#e5e2e1]/45 mt-1">Pending · ${c.confirmation_count}/${c.confirmations_required}</p>
-      </div>` : `<p class="text-xs text-[#e5e2e1]/45 mt-2">${(c.matrix_quadrant || "").replace(/_/g, " ")}</p>`}
+        <div class="confirm-segments" aria-label="Pending ${c.confirmation_count}/${required} validations">${confirmSegments(c.confirmation_count, required)}</div>
+        <p class="text-xs text-[#e5e2e1]/45 mt-1">Pending · ${c.confirmation_count}/${required}</p>
+      </div>` : ""}
     ${mergeCount > 1 ? `<p class="text-xs text-[#43e2d2]/60 mt-1">+${mergeCount - 1} signals merged</p>` : ""}
     <div class="flex flex-wrap gap-2 mt-3 action-buttons">
       ${canValidate ? `<button type="button" class="btn-validate bg-[#43e2d2] text-[#13100d] font-semibold px-3 py-1 rounded text-sm">Validate</button>` : ""}
-      ${isPending && c.user_confirmed ? `<span class="text-xs text-[#43e2d2] py-1">You validated</span>` : ""}
+      ${isPending && c.user_confirmed ? `<button type="button" class="btn-validated" disabled>✓ Validated</button>` : ""}
       ${isPending && !user?.id ? `<span class="text-xs text-[#e5e2e1]/50 py-1">Sign in to validate</span>` : ""}
       ${c.status === "published" ? `
-        <button type="button" class="btn-claim bg-[#cd7f32] text-[#13100d] font-semibold px-3 py-1 rounded text-sm">${claimed ? "Unclaim" : "Claim"}</button>
-        <button type="button" class="btn-pain bg-[#2a2a2a] text-[#ffb779] px-3 py-1 rounded text-sm">${c.user_pained ? "Unpain" : "Pain"}</button>
-        <button type="button" class="btn-solve bg-[#43e2d2]/20 text-[#43e2d2] px-3 py-1 rounded text-sm">Solve</button>
+        <button type="button" class="btn-watch bg-[#2a2a2a] text-[#43e2d2] px-3 py-1 rounded text-sm">${c.user_watched ? "Watching" : "Watch"}</button>
+        <button type="button" class="btn-claim bg-[#cd7f32] text-[#13100d] font-semibold px-3 py-1 rounded text-sm">${claimed ? "Stop pursuing" : "Pursue"}</button>
+        <button type="button" class="btn-pain bg-[#2a2a2a] text-[#ffb779] px-3 py-1 rounded text-sm">${c.user_pained ? "Seen this" : "I see this too"}</button>
+        <button type="button" class="btn-opinion bg-[#43e2d2]/20 text-[#43e2d2] px-3 py-1 rounded text-sm">Opinion</button>
       ` : ""}
     </div>
   `;
@@ -297,6 +282,17 @@ function wireCardActions(card, c, user) {
     }
   });
 
+  card.querySelector(".btn-watch")?.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    try {
+      await apiFetch(`/cases/${c.id}/watch`, { method: "POST", body: "{}" });
+      emitDataChanged("watch");
+      await loadCases(user);
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+
   card.querySelector(".btn-claim")?.addEventListener("click", async (e) => {
     e.stopPropagation();
     try {
@@ -319,20 +315,9 @@ function wireCardActions(card, c, user) {
     }
   });
 
-  card.querySelector(".btn-solve")?.addEventListener("click", async (e) => {
+  card.querySelector(".btn-opinion")?.addEventListener("click", (e) => {
     e.stopPropagation();
-    const text = prompt("Propose a solution:");
-    if (!text) return;
-    try {
-      await apiFetch(`/cases/${c.id}/solve`, {
-        method: "POST",
-        body: JSON.stringify({ solve_text: text }),
-      });
-      emitDataChanged("solve");
-      await loadCases(user);
-    } catch (err) {
-      alert(err.message);
-    }
+    navigate("case", { id: c.id });
   });
 }
 
@@ -359,7 +344,7 @@ function renderTable(cases, user) {
             <td class="p-2 text-[#e5e2e1]">${escapeHtml(c.topic)}</td>
             <td class="p-2 text-[#43e2d2]">${c.gap_score ?? "—"}</td>
             <td class="p-2">${c.pain_count ?? 0}</td>
-            <td class="p-2">${escapeHtml(c.domain ?? "—")}</td>
+            <td class="p-2">${escapeHtml(c.desk_line || c.domain_label || c.domain || "—")}</td>
             <td class="p-2">${escapeHtml(c.lifecycle_state ?? c.status)}</td>
             <td class="p-2">${escapeHtml(c.source ?? "—")}</td>
           </tr>`
@@ -376,15 +361,19 @@ function renderTable(cases, user) {
 async function loadCases(user) {
   const container = document.getElementById("cases");
   if (!container) return;
+  const gen = ++loadCasesGen;
 
   let cases = [];
   try {
     const qs = filtersToQuery(currentFilters);
     cases = await apiFetch(`/cases${qs}`);
   } catch (err) {
+    if (gen !== loadCasesGen) return;
     container.innerHTML = `<p class="text-[#ffb779]">${escapeHtml(err.message)}</p>`;
     return;
   }
+
+  if (gen !== loadCasesGen) return;
 
   if (!cases.length) {
     container.innerHTML = `
@@ -393,11 +382,11 @@ async function loadCases(user) {
         <ol class="text-sm text-[#e5e2e1]/75 space-y-2 mb-4 list-decimal list-inside">
           <li>Submit a problem (AI validates your wording)</li>
           <li>Community validates — then it publishes to the Matrix</li>
-          <li>Prospectors claim high-gap cases and propose solutions</li>
+          <li>Experts add opinion from their desk; teams can watch or pursue a cluster</li>
         </ol>
         <div class="flex flex-wrap gap-2">
           <button type="button" class="btn-primary" data-goto-submit>Submit a case</button>
-          <button type="button" class="btn-secondary" data-goto-prospector>Run ingest</button>
+          <button type="button" class="btn-secondary" data-goto-prospector>Search the web</button>
           <button type="button" class="btn-ghost" data-goto-matrix>View matrix</button>
         </div>
       </div>`;
@@ -424,24 +413,22 @@ async function loadCases(user) {
   if (pending.length) {
     const h = document.createElement("h3");
     h.className = "text-[#ffb779] font-semibold mb-2 col-span-full";
-    const scrapePending = pending.filter((c) =>
-      ["hackernews", "reddit", "ingest", "scrape"].includes(
-        String(c.source || "").toLowerCase()
-      )
-    ).length;
-    h.textContent =
-      scrapePending > 0
-        ? `Awaiting validation (${pending.length} · ${scrapePending} from scrape)`
-        : `Awaiting validation (${pending.length})`;
+    h.textContent = `Awaiting validation (${pending.length})`;
     container.appendChild(h);
     pending.forEach((c) => container.appendChild(renderCard(c, user)));
   }
 
-  if (published.length) {
+  const publishedGroups = currentFilters.domain
+    ? [{ id: currentFilters.domain, label: null, cases: published }]
+    : groupCasesByDomain(published);
+
+  for (const group of publishedGroups) {
     const h = document.createElement("h3");
     h.className = "text-[#43e2d2] font-semibold mb-2 mt-4 col-span-full";
-    h.textContent = "Published";
+    h.textContent = group.label
+      ? `${group.label} (${group.cases.length})`
+      : `Published (${group.cases.length})`;
     container.appendChild(h);
-    published.forEach((c) => container.appendChild(renderCard(c, user)));
+    group.cases.forEach((c) => container.appendChild(renderCard(c, user)));
   }
 }

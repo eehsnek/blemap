@@ -3,6 +3,7 @@ import { getStore } from "../store/index.js";
 import { getUserId, requireAuth } from "../middleware/auth.js";
 import { requireAdmin } from "../middleware/requireAdmin.js";
 import {
+  applyDeskFilter,
   filterCases,
   normalizeAdminReason,
   searchCases,
@@ -32,16 +33,21 @@ router.get("/cases", async (req, res, next) => {
       return res.status(501).json({ error: "Admin list not available" });
     }
     const cases = await store.adminListModeration(getUserId(req));
-    const filter = String(req.query.filter || "all").toLowerCase();
+    const filter = String(req.query.filter || "desk").toLowerCase();
     const q = String(req.query.q || "");
     const sort = String(req.query.sort || "priority").toLowerCase();
-    const filtered = sortCases(searchCases(filterCases(cases, filter), q), sort);
+    const desk = String(req.query.domain || "").toLowerCase();
+    const filtered = sortCases(
+      searchCases(applyDeskFilter(filterCases(cases, filter), desk), q),
+      sort
+    );
     res.json({
       cases: filtered,
       summary: summarizeCases(cases),
       filter,
       q,
       sort,
+      domain: desk || null,
     });
   } catch (err) {
     next(err);
@@ -301,6 +307,79 @@ router.get("/scrape", async (req, res, next) => {
       precase: feed.inserted || [],
       publishMode: (await import("../ingestion/config.js")).scrapePublishMode(),
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/precase/reject", async (req, res, next) => {
+  try {
+    const permalink = String(req.body?.permalink || "").trim();
+    const store = getStore();
+    if (!store.adminRejectPrecase) {
+      return res.status(501).json({ error: "Not supported" });
+    }
+    const result = await store.adminRejectPrecase(
+      permalink,
+      getUserId(req),
+      reasonFrom(req)
+    );
+    if (sendStoreError(res, result)) return;
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/precase/promote", async (req, res, next) => {
+  try {
+    const permalink = String(req.body?.permalink || "").trim();
+    const store = getStore();
+    if (!store.adminPromotePrecase) {
+      return res.status(501).json({ error: "Not supported" });
+    }
+    const result = await store.adminPromotePrecase(
+      permalink,
+      getUserId(req),
+      {
+        domain: req.body?.domain,
+        discipline: req.body?.discipline,
+      }
+    );
+    if (sendStoreError(res, result)) return;
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get("/expertise", async (req, res, next) => {
+  try {
+    const store = getStore();
+    if (!store.listExpertiseQueue) {
+      return res.json({ claims: [] });
+    }
+    res.json(await store.listExpertiseQueue());
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/expertise", async (req, res, next) => {
+  try {
+    const store = getStore();
+    if (!store.setExpertiseVerification) {
+      return res.status(501).json({ error: "Not supported" });
+    }
+    const result = await store.setExpertiseVerification(getUserId(req), {
+      userId: req.body?.userId,
+      organization: req.body?.organization,
+      desk: req.body?.desk,
+      status: req.body?.status,
+      reason: reasonFrom(req),
+    });
+    if (sendStoreError(res, result)) return;
+    res.json(result);
   } catch (err) {
     next(err);
   }

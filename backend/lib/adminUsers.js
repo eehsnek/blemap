@@ -1,15 +1,26 @@
 import { getSupabaseAdmin } from "./supabaseAdmin.js";
+import { resolveExpertiseStatus, verificationKey } from "./expertise.js";
+import { canonicalDomain } from "../../shared/taxonomy.js";
 
-const MANAGEABLE_ROLES = new Set([
-  "user",
-  "guest",
-  "prospector",
-  "poster",
-  "admin",
-]);
+export const WORKSPACE_ROLES = [
+  { id: "user", label: "Member" },
+  { id: "admin", label: "Archive Steward" },
+];
+
+const MANAGEABLE_ROLES = new Set(WORKSPACE_ROLES.map((r) => r.id));
+
+export function canonicalWorkspaceRole(name) {
+  return String(name || "").toLowerCase() === "admin" ? "admin" : "user";
+}
+
+export function workspaceRoleLabel(name) {
+  return canonicalWorkspaceRole(name) === "admin"
+    ? "Archive Steward"
+    : "Member";
+}
 
 export function manageableRoles() {
-  return [...MANAGEABLE_ROLES];
+  return WORKSPACE_ROLES.map((r) => ({ ...r }));
 }
 
 async function logStewardAudit(admin, { eventType, actorId, targetUserId, metadata }) {
@@ -53,23 +64,57 @@ export async function listStewardUsers() {
     return { error: "SUPABASE_SERVICE_ROLE_KEY required for user management", status: 503 };
   }
 
-  const { data: profiles, error } = await admin
+  let { data: profiles, error } = await admin
     .from("profiles")
-    .select("id, username, role_id, disabled, created_at, roles(name)")
+    .select(
+      "id, username, role_id, disabled, created_at, organization, title, expertise_domain, public_profile_url, roles(name)"
+    )
     .order("created_at", { ascending: false });
+  if (error) {
+    ({ data: profiles, error } = await admin
+      .from("profiles")
+      .select("id, username, role_id, disabled, created_at, roles(name)")
+      .order("created_at", { ascending: false }));
+  }
   if (error) throw error;
 
   const emails = await emailMap(admin);
+  const verifications = new Map();
+  const { data: xpRows, error: xpErr } = await admin
+    .from("expertise_verifications")
+    .select("*");
+  if (!xpErr) {
+    for (const row of xpRows || []) {
+      verifications.set(
+        verificationKey(row.user_id, row.organization, row.desk),
+        row
+      );
+    }
+  }
   const users = (profiles || []).map((p) => {
     const auth = emails.get(p.id) || {};
+    const desk = canonicalDomain(p.expertise_domain) || "";
+    const verification = verifications.get(
+      verificationKey(p.id, p.organization, desk)
+    );
     return {
       id: p.id,
       username: p.username || null,
       email: auth.email || null,
-      role: p.roles?.name || "user",
+      role: canonicalWorkspaceRole(p.roles?.name),
+      role_label: workspaceRoleLabel(p.roles?.name),
       disabled: Boolean(p.disabled),
       created_at: p.created_at || auth.createdAt || null,
       last_sign_in_at: auth.lastSignIn || null,
+      organization: p.organization || null,
+      title: p.title || null,
+      expertise_domain: p.expertise_domain || null,
+      expertise_status: resolveExpertiseStatus({
+        email: auth.email,
+        organization: p.organization,
+        public_profile_url: p.public_profile_url,
+        verification,
+      }),
     };
   });
 
@@ -81,7 +126,10 @@ export async function setUserRole(targetUserId, roleName, actorId) {
     .trim()
     .toLowerCase();
   if (!MANAGEABLE_ROLES.has(role)) {
-    return { error: `Invalid role. Use: ${[...MANAGEABLE_ROLES].join(", ")}`, status: 400 };
+    return {
+      error: "Role must be Member or Archive Steward",
+      status: 400,
+    };
   }
   if (!targetUserId) {
     return { error: "user id required", status: 400 };

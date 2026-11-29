@@ -1,6 +1,5 @@
 import { escapeHtml } from "../util.js";
-
-const DOMAINS = ["", "general", "law", "medicine", "tech", "finance", "community"];
+import { DOMAINS } from "/shared/taxonomy.js";
 
 /**
  * Mount filter bar; calls onChange(filters) with query params object.
@@ -9,13 +8,15 @@ const DOMAINS = ["", "general", "law", "medicine", "tech", "finance", "community
  * @param {function} opts.onChange
  * @param {boolean} [opts.domainOnly]
  */
-export function mountCaseFilters(container, { onChange, domainOnly = false }) {
+export function mountCaseFilters(container, { onChange, domainOnly = false, hideDomain = false }) {
+  const showDomain = !hideDomain;
   container.innerHTML = `
     <div class="case-filters">
       ${domainOnly ? "" : `<input type="search" id="cf-q" class="case-filters__input" placeholder="Search cases…" aria-label="Search cases">`}
-      <select id="cf-domain" class="case-filters__select" aria-label="Filter by domain">
-        ${DOMAINS.map((d) => `<option value="${escapeHtml(d)}">${d ? escapeHtml(d) : "All domains"}</option>`).join("")}
-      </select>
+      ${showDomain ? `<select id="cf-domain" class="case-filters__select" aria-label="Filter by domain">
+        <option value="">All desks</option>
+        ${DOMAINS.map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.label)}</option>`).join("")}
+      </select>` : ""}
       ${domainOnly ? "" : `
         <select id="cf-status" class="case-filters__select" aria-label="Filter by status">
           <option value="">All statuses</option>
@@ -29,19 +30,33 @@ export function mountCaseFilters(container, { onChange, domainOnly = false }) {
           <option value="green">Resolved</option>
         </select>
       `}
+      <button type="button" id="cf-reset" class="case-filters__reset" hidden>Reset filters</button>
     </div>
   `;
 
   let debounceTimer;
+  const readFilters = () => ({
+    q: domainOnly ? null : document.getElementById("cf-q")?.value?.trim() || null,
+    domain: hideDomain
+      ? null
+      : document.getElementById("cf-domain")?.value || null,
+    status: domainOnly ? null : document.getElementById("cf-status")?.value || null,
+    lifecycle_state: domainOnly
+      ? null
+      : document.getElementById("cf-lifecycle")?.value || null,
+  });
+
+  const isActive = (filters) =>
+    Boolean(filters.q || filters.domain || filters.status || filters.lifecycle_state);
+
+  const syncReset = () => {
+    const reset = document.getElementById("cf-reset");
+    if (reset) reset.hidden = !isActive(readFilters());
+  };
+
   const emit = () => {
-    const filters = {
-      q: domainOnly ? null : document.getElementById("cf-q")?.value?.trim() || null,
-      domain: document.getElementById("cf-domain")?.value || null,
-      status: domainOnly ? null : document.getElementById("cf-status")?.value || null,
-      lifecycle_state: domainOnly
-        ? null
-        : document.getElementById("cf-lifecycle")?.value || null,
-    };
+    const filters = readFilters();
+    syncReset();
     onChange(filters);
   };
 
@@ -57,10 +72,36 @@ export function mountCaseFilters(container, { onChange, domainOnly = false }) {
     el.addEventListener("change", emit);
   });
 
-  return () => {
+  document.getElementById("cf-reset")?.addEventListener("click", () => {
+    cleanup.setFilters({
+      q: "",
+      domain: "",
+      status: "",
+      lifecycle_state: "",
+    });
+  });
+
+  function cleanup() {
     clearTimeout(debounceTimer);
     container.innerHTML = "";
+  }
+
+  cleanup.setFilters = (partial = {}) => {
+    const qInput = document.getElementById("cf-q");
+    const domainEl = document.getElementById("cf-domain");
+    const statusEl = document.getElementById("cf-status");
+    const lifeEl = document.getElementById("cf-lifecycle");
+    if (qInput && partial.q !== undefined) qInput.value = partial.q || "";
+    if (domainEl && partial.domain !== undefined) domainEl.value = partial.domain || "";
+    if (statusEl && partial.status !== undefined) statusEl.value = partial.status || "";
+    if (lifeEl && partial.lifecycle_state !== undefined) {
+      lifeEl.value = partial.lifecycle_state || "";
+    }
+    emit();
   };
+
+  syncReset();
+  return cleanup;
 }
 
 export function filtersToQuery(filters = {}) {

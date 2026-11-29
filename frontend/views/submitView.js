@@ -228,7 +228,7 @@ function renderSuccessPreview(draft) {
         <p class="font-bold text-lg text-[#ffb779]">${escapeHtml(s.topic)}</p>
         <p class="mt-2 text-[#e5e2e1]/85">${escapeHtml(s.summary)}</p>
         <div class="flex flex-wrap gap-2 mt-3 text-xs">
-          <span class="metrics-pill">${escapeHtml(s.domain)}</span>
+          <span class="metrics-pill">${escapeHtml([s.domain, s.discipline, s.domain_secondary].filter(Boolean).join(" · "))}</span>
           <span class="metrics-pill">Pain ~${painPct}%</span>
           <span class="metrics-pill">${escapeHtml(s.category)}</span>
         </div>
