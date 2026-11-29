@@ -2,36 +2,55 @@ import { apiFetch } from "../api.js";
 import { navigate } from "../router.js";
 import { escapeHtml } from "../util.js";
 import { emitDataChanged, onDataChanged, debounce } from "../lib/events.js";
+import {
+  DOMAINS,
+  canonicalDomain,
+  deskLine,
+  domainLabel,
+  groupCasesByDomain,
+  sensitiveDomain,
+} from "/shared/taxonomy.js";
 
-/** @typedef {'all'|'pending'|'scrape'|'sensitive'|'claimed'|'hidden'|'flagged'} StewardFilter */
+/** @typedef {'desk'|'scrape'|'sensitive'|'flagged'|'all'} StewardFilter */
 /** @typedef {'priority'|'newest'|'oldest'|'gap'} StewardSort */
 
 /** @type {StewardFilter} */
-let currentFilter = "all";
+let currentFilter = "desk";
 /** @type {StewardSort} */
 let currentSort = "priority";
 let searchQuery = "";
 let actionReason = "";
+/** @type {string|null} */
+let currentDesk = null;
 /** @type {Set<string>} */
 let selectedIds = new Set();
 /** @type {Map<string, object>} */
 let caseById = new Map();
 let unsubData = null;
-/** @type {string[]} */
-let roleOptions = ["user", "admin"];
+/** @type {{ id: string, label: string }[]} */
+let roleOptions = [
+  { id: "user", label: "Member" },
+  { id: "admin", label: "Archive Steward" },
+];
 let queueUsers = [];
+let expertiseClaims = [];
+let usersFilter = "all";
 
-const FILTERS = [
+const USER_FILTERS = [
   { id: "all", label: "All" },
-  { id: "pending", label: "Needs publish" },
-  { id: "flagged", label: "Flagged" },
-  { id: "scrape", label: "Scrape pending" },
-  { id: "sensitive", label: "Sensitive" },
-  { id: "claimed", label: "Claimed" },
-  { id: "hidden", label: "Hidden" },
+  { id: "stewards", label: "Stewards" },
+  { id: "org", label: "Has org" },
+  { id: "checkable", label: "Checkable" },
+  { id: "unverified", label: "Unverified" },
 ];
 
-const DOMAINS = ["general", "law", "medicine", "tech", "finance"];
+const FILTERS = [
+  { id: "desk", label: "Needs a desk" },
+  { id: "scrape", label: "Firehose" },
+  { id: "sensitive", label: "Sensitive" },
+  { id: "flagged", label: "Flagged" },
+  { id: "all", label: "All" },
+];
 const SORTS = [
   { id: "priority", label: "Priority first" },
   { id: "newest", label: "Newest first" },
@@ -50,12 +69,10 @@ export async function mount(container, opts = {}) {
 
   container.innerHTML = `
     <div class="steward">
-      <header class="steward-hero onboarding-card mb-8">
-        <p class="text-sm uppercase tracking-wide text-[#43e2d2] mb-1">Living Archive · Ops</p>
-        <h1 class="text-2xl md:text-3xl font-bold text-[#ffb779] mb-2">Archive Steward</h1>
-        <p class="text-[#e5e2e1]/70 text-sm max-w-2xl">
-          Ops desk for curators — not the community matrix. Flag cases, manage users,
-          run scraping, and repair intelligence before it reaches prospectors.
+      <header class="steward-hero steward-hero--compact onboarding-card">
+        <h1 class="font-bold text-[#ffb779]">Archive Steward</h1>
+        <p class="text-[#e5e2e1]/70 text-sm">
+          Classify desks. Confirm org coverage. Firehose stays pending until a desk is set.
         </p>
       </header>
       <div id="admin-msg" class="steward-msg mb-4 text-sm hidden" role="status"></div>
@@ -68,6 +85,8 @@ export async function mount(container, opts = {}) {
     await mountUsers(panel);
   } else if (section === "scrape") {
     await mountScrape(panel);
+  } else if (section === "expertise") {
+    await mountExpertise(panel);
   } else {
     await mountQueue(panel);
   }
@@ -100,22 +119,23 @@ function formatWhen(value) {
 
 function casePriorityLabel(c) {
   if (c.flagged) return "Flagged";
+  if (c.needs_desk) return "Needs a desk";
   if (
     c.status === "pending" &&
     ["hackernews", "reddit", "ingest", "scrape"].includes(
       String(c.source || "").toLowerCase()
     )
   ) {
-    return "Scrape triage";
+    return "Firehose triage";
   }
   if (
     c.status === "pending" &&
-    ["law", "medicine"].includes(String(c.domain || "").toLowerCase())
+    (sensitiveDomain(c.domain) || sensitiveDomain(c.domain_secondary))
   ) {
     return "Sensitive review";
   }
   if (c.status === "pending") return "Needs publish";
-  if (c.claimed_by) return "Claimed follow-up";
+  if (c.claimed_by) return "Pursued follow-up";
   if (c.status === "archived") return "Hidden";
   return "Routine";
 }
@@ -128,14 +148,14 @@ async function mountQueue(panel) {
     <section id="steward-context" class="steward-context mb-6 hidden"></section>
 
     <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
-      <h2 class="text-xl font-semibold text-[#ffb779]">Moderation queue</h2>
+      <h2 class="text-xl font-semibold text-[#ffb779]">Desk queue</h2>
       <button type="button" id="steward-refresh" class="btn-ghost text-sm">Refresh</button>
     </div>
 
     <div class="steward-toolbar mb-4">
       <div>
         <label class="steward-search-label" for="steward-search">Search archive</label>
-        <input id="steward-search" type="search" class="steward-search" placeholder="Topic, summary, domain, id…" value="${escapeAttr(searchQuery)}" />
+        <input id="steward-search" type="search" class="steward-search" placeholder="Topic, desk, discipline, id…" value="${escapeAttr(searchQuery)}" />
       </div>
       <div>
         <label class="steward-search-label" for="steward-sort">Queue order</label>
@@ -217,7 +237,11 @@ function renderBulkBar() {
   el.classList.remove("hidden");
   el.innerHTML = `
     <span class="steward-bulk__count">${selectedIds.size} selected</span>
-    <button type="button" data-bulk="publish" class="btn-primary text-sm">Bulk publish</button>
+    ${
+      currentFilter === "desk" || currentFilter === "scrape"
+        ? ""
+        : `<button type="button" data-bulk="publish" class="btn-primary text-sm">Bulk publish</button>`
+    }
     <button type="button" data-bulk="hide" class="btn-ghost text-sm">Bulk hide</button>
     <button type="button" data-bulk="restore" class="btn-secondary text-sm">Bulk restore</button>
     <button type="button" data-bulk="clear" class="btn-ghost text-sm">Clear</button>
@@ -244,12 +268,10 @@ async function loadPulseContext() {
     const s = summary || {};
     pulse.innerHTML = `
       <div class="metrics-row__inner">
-        <span class="metrics-pill">${s.pending ?? 0} pending</span>
+        <span class="metrics-pill metrics-pill--domain">${s.scrapePending ?? 0} firehose awaiting</span>
+        <span class="metrics-pill">${s.needsDesk ?? 0} needs a desk</span>
+        <span class="metrics-pill">${s.sensitive ?? 0} sensitive</span>
         <span class="metrics-pill">${s.flagged ?? 0} flagged</span>
-        <span class="metrics-pill metrics-pill--domain">${s.scrapePending ?? 0} scrape awaiting</span>
-        <span class="metrics-pill">${s.claimed ?? 0} claimed</span>
-        <span class="metrics-pill">${s.archived ?? 0} hidden</span>
-        <span class="metrics-pill">${s.published ?? 0} published</span>
       </div>`;
     if (ctx) {
       const run = ingestion?.lastRun;
@@ -277,6 +299,7 @@ async function loadQueue() {
       sort: currentSort,
     });
     if (searchQuery) qs.set("q", searchQuery);
+    if (currentDesk) qs.set("domain", currentDesk);
     const { cases, summary } = await apiFetch(`/admin/cases?${qs}`);
     caseById = new Map((cases || []).map((c) => [c.id, c]));
     selectedIds = new Set([...selectedIds].filter((id) => caseById.has(id)));
@@ -296,11 +319,77 @@ async function loadQueue() {
         </div>`;
       return;
     }
-    list.innerHTML = cases.map(renderCard).join("");
+    list.innerHTML = currentDesk
+      ? cases.map(renderCard).join("")
+      : groupCasesByDomain(cases)
+          .map(
+            (g) => `
+        <h3 class="steward-desk-heading">${escapeHtml(g.label)} (${g.cases.length})</h3>
+        ${g.cases.map(renderCard).join("")}`
+          )
+          .join("");
     wireCards(list);
   } catch (err) {
     list.innerHTML = `<p class="text-[#ffb779]">${escapeHtml(err.message)}</p>`;
   }
+}
+
+function coveragePct(c) {
+  const v = Number(c.coverage);
+  if (Number.isFinite(v) && v > 0) return Math.round(v * 100);
+  if (c.has_solution) return 92;
+  return 12;
+}
+
+function deskOptions(selected) {
+  const id = canonicalDomain(selected);
+  return `<option value="">—</option>${DOMAINS.map(
+    (d) =>
+      `<option value="${escapeAttr(d.id)}"${id === d.id ? " selected" : ""}>${escapeHtml(d.label)}</option>`
+  ).join("")}`;
+}
+
+function disciplineOptions(domainId, selected) {
+  const rec = DOMAINS.find((d) => d.id === canonicalDomain(domainId));
+  const discs = rec?.disciplines || [];
+  return `<option value="">—</option>${discs
+    .map(
+      (d) =>
+        `<option value="${escapeAttr(d.id)}"${d.id === selected ? " selected" : ""}>${escapeHtml(d.label)}</option>`
+    )
+    .join("")}`;
+}
+
+function xpChip(status) {
+  const s = String(status || "unverified");
+  return `<span class="steward-chip">${escapeHtml(s)}</span>`;
+}
+
+function opinionBlocks(c) {
+  const solves = c.solves || [];
+  const orgServed = solves.filter(
+    (s) => s.stance === "already_served" && s.capacity === "org"
+  );
+  const accepted = solves.filter((s) => s.accepted);
+  const shown = [];
+  for (const s of orgServed) {
+    shown.push(`
+      <div class="steward-solve">
+        <p class="text-xs text-[#43e2d2]/80 mb-1">In-market brief · ${escapeHtml(s.affiliation_org || "Org")} ${xpChip(s.expertise_status)}</p>
+        <p class="text-sm text-[#e5e2e1]/85">${escapeHtml(s.solve_text || "")}</p>
+      </div>`);
+  }
+  for (const s of accepted) {
+    if (orgServed.some((o) => o.id === s.id)) continue;
+    shown.push(`
+      <div class="steward-solve" data-solve-id="${escapeHtml(s.id)}">
+        <p class="text-xs text-[#e5e2e1]/55 mb-1">Legacy accepted coverage</p>
+        <p class="text-sm text-[#e5e2e1]/85 mb-2">${escapeHtml(s.solve_text || "")}</p>
+        <button type="button" data-act="unaccept-solve" class="btn-ghost text-sm">Clear coverage mark</button>
+      </div>`);
+  }
+  if (!shown.length) return "";
+  return `<div class="steward-solves mb-3">${shown.join("")}</div>`;
 }
 
 function renderCard(c) {
@@ -308,7 +397,9 @@ function renderCard(c) {
   const archived = c.status === "archived";
   const claimed = Boolean(c.claimed_by);
   const flagged = Boolean(c.flagged);
-  const sensitive = ["law", "medicine"].includes(String(c.domain || "").toLowerCase());
+  const covered = Boolean(c.has_solution);
+  const sensitive =
+    sensitiveDomain(c.domain) || sensitiveDomain(c.domain_secondary);
   const scrape = ["hackernews", "reddit", "ingest", "scrape"].includes(
     String(c.source || "").toLowerCase()
   );
@@ -322,13 +413,10 @@ function renderCard(c) {
           ? "steward-card--claimed"
           : "steward-card--published";
   const checked = selectedIds.has(c.id) ? "checked" : "";
-  const accepted = (c.solves || []).filter((s) => s.accepted);
   const priority = casePriorityLabel(c);
   const createdAt = formatWhen(c.created_at);
-  const domainOpts = DOMAINS.map(
-    (d) =>
-      `<option value="${d}"${c.domain === d ? " selected" : ""}>${d}</option>`
-  ).join("");
+  const desk = c.desk_line || deskLine(c);
+  const deskId = canonicalDomain(c.domain) || "";
 
   return `
     <article class="steward-card ${toneClass}" data-id="${escapeHtml(c.id)}" data-topic="${escapeHtml(c.topic || "")}">
@@ -338,17 +426,34 @@ function renderCard(c) {
           <div>
             <p class="steward-priority text-xs">${escapeHtml(priority)}</p>
             <h3 class="font-semibold text-[#ffb779] text-lg">${escapeHtml(c.topic)}</h3>
+            <p class="steward-desk-line text-xs">${escapeHtml(desk)}</p>
           </div>
         </label>
         <div class="flex flex-wrap gap-2 text-xs items-center">
           <span class="steward-chip steward-chip--status">${escapeHtml(c.status)}</span>
           ${flagged ? `<span class="steward-chip steward-chip--flag">flagged</span>` : ""}
-          ${scrape ? `<span class="steward-chip">scrape</span>` : ""}
+          ${scrape ? `<span class="steward-chip">firehose</span>` : ""}
           ${sensitive ? `<span class="steward-chip steward-chip--sensitive">sensitive</span>` : ""}
-          ${claimed ? `<span class="steward-chip steward-chip--claim">claimed</span>` : ""}
+          ${claimed ? `<span class="steward-chip steward-chip--claim">pursued</span>` : ""}
+          ${covered ? `<span class="steward-chip steward-chip--covered">covered</span>` : ""}
+        </div>
+      </div>
+      <div class="steward-classify">
+        <div>
+          <label class="steward-field-label">Desk</label>
+          <select data-inline="domain" class="steward-field">${deskOptions(deskId)}</select>
+        </div>
+        <div>
+          <label class="steward-field-label">Discipline</label>
+          <select data-inline="discipline" class="steward-field">${disciplineOptions(deskId, c.discipline)}</select>
         </div>
       </div>
       <p class="text-sm text-[#e5e2e1]/75 mb-3">${escapeHtml(c.summary || "")}</p>
+      ${
+        c.disclaimer
+          ? `<p class="steward-disclaimer text-xs mb-3">${escapeHtml(c.disclaimer)}</p>`
+          : ""
+      }
       ${
         flagged && c.flag_reason
           ? `<p class="steward-flag-reason text-xs mb-3">Flag · ${escapeHtml(c.flag_reason)}</p>`
@@ -356,8 +461,11 @@ function renderCard(c) {
       }
       <div class="steward-meta text-xs text-[#e5e2e1]/50 mb-3">
         <span>Source · ${escapeHtml(c.source || "user")}</span>
-        <span>Domain · ${escapeHtml(c.domain || "general")}</span>
+        <span>Desk · ${escapeHtml(domainLabel(c.domain))}</span>
         <span>Gap · ${c.gap_score ?? "—"}</span>
+        <span>Coverage · ${coveragePct(c)}%</span>
+        <span>Opinions · ${c.solve_count ?? (c.solves || []).length}</span>
+        <span>Watching · ${c.watch_count ?? 0}</span>
         <span>Created · ${escapeHtml(createdAt)}</span>
         ${
           pending
@@ -365,31 +473,34 @@ function renderCard(c) {
             : ""
         }
       </div>
-      ${
-        accepted.length
-          ? `<div class="steward-solves mb-3">
-              ${accepted
-                .map(
-                  (s) => `
-                <div class="steward-solve" data-solve-id="${escapeHtml(s.id)}">
-                  <p class="text-xs text-[#e5e2e1]/55 mb-1">Accepted solution</p>
-                  <p class="text-sm text-[#e5e2e1]/85 mb-2">${escapeHtml(s.solve_text || "")}</p>
-                  <button type="button" data-act="unaccept-solve" class="btn-ghost text-sm">Reopen (unaccept)</button>
-                </div>`
-                )
-                .join("")}
-            </div>`
-          : ""
-      }
+      ${opinionBlocks(c)}
       <div class="flex flex-wrap gap-2 admin-actions mb-2">
         ${pending ? `<button type="button" data-act="publish" class="btn-primary text-sm">Publish</button>` : ""}
         ${!flagged ? `<button type="button" data-act="flag" class="btn-ghost text-sm">Flag</button>` : `<button type="button" data-act="unflag" class="btn-secondary text-sm">Clear flag</button>`}
         ${!archived ? `<button type="button" data-act="hide" class="btn-ghost text-sm">Hide</button>` : ""}
         ${archived ? `<button type="button" data-act="restore" class="btn-secondary text-sm">Restore</button>` : ""}
-        ${claimed ? `<button type="button" data-act="unclaim" class="btn-ghost text-sm">Force unclaim</button>` : ""}
+        ${claimed ? `<button type="button" data-act="unclaim" class="btn-ghost text-sm">Release pursue</button>` : ""}
         <button type="button" data-act="toggle-repair" class="btn-ghost text-sm">Repair</button>
         <button type="button" data-act="toggle-audit" class="btn-ghost text-sm">Audit</button>
-        <button type="button" data-act="open" class="btn-ghost text-sm">Inspect</button>
+        <button type="button" data-act="toggle-inspect" class="btn-ghost text-sm">Inspect</button>
+      </div>
+      <div class="steward-inspect hidden" data-panel="inspect">
+        <p class="text-sm text-[#e5e2e1]/80 mb-2">${escapeHtml(c.summary || "")}</p>
+        <p class="text-xs text-[#e5e2e1]/50 mb-2">
+          ${escapeHtml(desk)} · coverage ${coveragePct(c)}% · ${escapeHtml(c.source || "user")}
+        </p>
+        ${
+          Array.isArray(c.permalinks) && c.permalinks.length
+            ? `<p class="text-xs text-[#e5e2e1]/45 mb-2">${c.permalinks.length} source link${c.permalinks.length === 1 ? "" : "s"}</p>`
+            : ""
+        }
+        ${opinionBlocks(c) || `<p class="text-xs text-[#e5e2e1]/45">No org briefs yet.</p>`}
+        ${
+          c.disclaimer
+            ? `<p class="steward-disclaimer text-xs mt-2">${escapeHtml(c.disclaimer)}</p>`
+            : ""
+        }
+        <button type="button" data-act="open" class="btn-ghost text-sm mt-2">Open community view</button>
       </div>
       <div class="steward-repair hidden" data-panel="repair">
         <label class="steward-field-label">Reason (audit)</label>
@@ -400,8 +511,18 @@ function renderCard(c) {
         <textarea data-field="summary" class="steward-field steward-field--area" rows="3">${escapeHtml(c.summary || "")}</textarea>
         <div class="steward-repair-row">
           <div>
-            <label class="steward-field-label">Domain</label>
-            <select data-field="domain" class="steward-field">${domainOpts}</select>
+            <label class="steward-field-label">Desk</label>
+            <select data-field="domain" class="steward-field">${deskOptions(deskId)}</select>
+          </div>
+          <div>
+            <label class="steward-field-label">Discipline</label>
+            <select data-field="discipline" class="steward-field">${disciplineOptions(deskId, c.discipline)}</select>
+          </div>
+        </div>
+        <div class="steward-repair-row">
+          <div>
+            <label class="steward-field-label">Secondary desk</label>
+            <select data-field="domain_secondary" class="steward-field">${deskOptions(c.domain_secondary)}</select>
           </div>
           <div>
             <label class="steward-field-label">Category</label>
@@ -443,6 +564,18 @@ function wireCards(list) {
       else selectedIds.delete(id);
       renderBulkBar();
     });
+    article.querySelector('[data-field="domain"]')?.addEventListener("change", (e) => {
+      const disc = article.querySelector('[data-field="discipline"]');
+      if (disc) disc.innerHTML = disciplineOptions(e.target.value, "");
+    });
+    article.querySelector('[data-inline="domain"]')?.addEventListener("change", (e) => {
+      const disc = article.querySelector('[data-inline="discipline"]');
+      if (disc) disc.innerHTML = disciplineOptions(e.target.value, "");
+      void saveInlineDesk(article);
+    });
+    article.querySelector('[data-inline="discipline"]')?.addEventListener("change", () => {
+      void saveInlineDesk(article);
+    });
     article.querySelectorAll("[data-act]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const act = btn.dataset.act;
@@ -450,6 +583,10 @@ function wireCards(list) {
         const topic = article.dataset.topic;
         if (act === "toggle-repair") {
           article.querySelector('[data-panel="repair"]')?.classList.toggle("hidden");
+          return;
+        }
+        if (act === "toggle-inspect") {
+          article.querySelector('[data-panel="inspect"]')?.classList.toggle("hidden");
           return;
         }
         if (act === "toggle-audit") {
@@ -477,6 +614,8 @@ function readRepair(article) {
     topic: get("topic"),
     summary: get("summary"),
     domain: get("domain"),
+    domain_secondary: get("domain_secondary"),
+    discipline: get("discipline"),
     category: get("category"),
     cta_text: get("cta_text"),
     intoCaseId: get("intoCaseId"),
@@ -549,6 +688,31 @@ async function onBulk(action) {
   }
 }
 
+async function saveInlineDesk(article) {
+  const id = article.dataset.id;
+  const domain = article.querySelector('[data-inline="domain"]')?.value;
+  const discipline = article.querySelector('[data-inline="discipline"]')?.value;
+  if (!id || !domain) {
+    showMsg("Pick a desk before saving.", "warn");
+    return;
+  }
+  try {
+    await apiFetch(`/admin/cases/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        domain,
+        discipline: discipline || undefined,
+        reason: actionReason || "desk classify",
+      }),
+    });
+    emitDataChanged("admin");
+    showMsg(`Desk set to ${domainLabel(domain)}`, "ok");
+    await refreshQueue();
+  } catch (err) {
+    showMsg(err.message, "warn");
+  }
+}
+
 async function onAction(id, act, topic, article, extra = {}) {
   showMsg("");
   const repair = article ? readRepair(article) : {};
@@ -567,7 +731,7 @@ async function onAction(id, act, topic, article, extra = {}) {
       if (!window.confirm(`Restore “${topic || "this case"}”?`)) return;
     }
     if (act === "unclaim") {
-      if (!window.confirm(`Clear the claim on “${topic || "this case"}”?`)) return;
+      if (!window.confirm(`Release pursue on “${topic || "this case"}”?`)) return;
     }
     if (act === "flag") {
       await apiFetch(`/admin/cases/${id}/flag`, {
@@ -618,6 +782,8 @@ async function onAction(id, act, topic, article, extra = {}) {
           topic: repair.topic,
           summary: repair.summary,
           domain: repair.domain,
+          domain_secondary: repair.domain_secondary,
+          discipline: repair.discipline,
           category: repair.category,
           cta_text: repair.cta_text,
           reason: repair.reason || actionReason || undefined,
@@ -636,7 +802,7 @@ async function onAction(id, act, topic, article, extra = {}) {
         }),
       });
       emitDataChanged("admin");
-      showMsg("Solution unaccepted", "ok");
+      showMsg("Coverage mark cleared", "ok");
       await refreshQueue();
       return;
     }
@@ -664,7 +830,7 @@ async function onAction(id, act, topic, article, extra = {}) {
         publish: "Published",
         hide: "Hidden",
         restore: "Restored",
-        unclaim: "Claim cleared",
+        unclaim: "Pursue released",
       })[act] || act,
       "ok"
     );
@@ -679,20 +845,20 @@ async function onAction(id, act, topic, article, extra = {}) {
 async function mountUsers(panel) {
   panel.innerHTML = `
     <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
-      <h2 class="text-xl font-semibold text-[#ffb779]">Users</h2>
+      <h2 class="text-xl font-semibold text-[#ffb779]">People</h2>
       <button type="button" id="users-refresh" class="btn-ghost text-sm">Refresh</button>
     </div>
     <p class="text-sm text-[#e5e2e1]/60 mb-4 max-w-2xl">
-      Promote Archive Stewards, demote to community roles, or disable accounts.
-      Disabled users cannot call authenticated APIs.
+      Who can enter the steward desk. Expertise confirm stays on Expertise — this list only sets Member or Archive Steward.
     </p>
-    <div class="steward-toolbar mb-4">
+    <div class="steward-toolbar mb-3">
       <div>
-        <label class="steward-search-label" for="users-search">Search users</label>
-        <input id="users-search" type="search" class="steward-search" placeholder="Email, username, id…" />
+        <label class="steward-search-label" for="users-search">Search</label>
+        <input id="users-search" type="search" class="steward-search" placeholder="Org, email, desk…" />
       </div>
     </div>
-    <div id="users-list" class="steward-users">Loading users…</div>
+    <div id="users-filters" class="steward-filters mb-4" role="tablist"></div>
+    <div id="users-list" class="steward-users">Loading people…</div>
   `;
   document.getElementById("users-refresh")?.addEventListener("click", () =>
     loadUsers()
@@ -701,7 +867,53 @@ async function mountUsers(panel) {
     "input",
     debounce(() => renderUsers(), 150)
   );
+  renderUserFilters();
   await loadUsers();
+}
+
+function renderUserFilters() {
+  const el = document.getElementById("users-filters");
+  if (!el) return;
+  el.innerHTML = USER_FILTERS.map(
+    (f) => `
+    <button type="button" role="tab" data-user-filter="${f.id}"
+      class="steward-filter${f.id === usersFilter ? " is-active" : ""}"
+      aria-selected="${f.id === usersFilter}">
+      ${escapeHtml(f.label)}
+    </button>`
+  ).join("");
+  el.querySelectorAll("[data-user-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      usersFilter = btn.dataset.userFilter || "all";
+      renderUserFilters();
+      renderUsers();
+    });
+  });
+}
+
+function normalizeRoleOptions(roles) {
+  const ids = new Set(
+    (roles || [])
+      .map((r) => (typeof r === "string" ? r : r?.id))
+      .filter((id) => id === "user" || id === "admin")
+  );
+  if (!ids.size) {
+    ids.add("user");
+    ids.add("admin");
+  }
+  return [
+    ids.has("user") ? { id: "user", label: "Member" } : null,
+    ids.has("admin") ? { id: "admin", label: "Archive Steward" } : null,
+  ].filter(Boolean);
+}
+
+function memberDisplayName(u) {
+  return u.organization || u.username || (u.email || "").split("@")[0] || u.id;
+}
+
+function deskDisplay(u) {
+  const id = canonicalDomain(u.expertise_domain);
+  return id ? domainLabel(id) : "no desk";
 }
 
 async function loadUsers() {
@@ -709,7 +921,7 @@ async function loadUsers() {
   if (!list) return;
   try {
     const { users, roles } = await apiFetch("/admin/users");
-    roleOptions = roles?.length ? roles : ["user", "admin"];
+    roleOptions = normalizeRoleOptions(roles);
     queueUsers = users || [];
     renderUsers();
   } catch (err) {
@@ -722,40 +934,71 @@ function renderUsers() {
   if (!list) return;
   const term =
     document.getElementById("users-search")?.value?.trim().toLowerCase() || "";
-  const users = !term
-    ? queueUsers
-    : queueUsers.filter((u) =>
-        [u.email, u.username, u.id, u.role]
-          .map((v) => String(v || "").toLowerCase())
-          .join(" ")
-          .includes(term)
-      );
+  let users = queueUsers;
+  if (usersFilter === "stewards") {
+    users = users.filter((u) => u.role === "admin");
+  } else if (usersFilter === "org") {
+    users = users.filter((u) => Boolean(u.organization));
+  } else if (usersFilter === "checkable") {
+    users = users.filter(
+      (u) => u.expertise_status === "checkable" || u.expertise_status === "confirmed"
+    );
+  } else if (usersFilter === "unverified") {
+    users = users.filter((u) => (u.expertise_status || "unverified") === "unverified");
+  }
+  if (term) {
+    users = users.filter((u) =>
+      [
+        u.email,
+        u.username,
+        u.id,
+        u.role,
+        u.role_label,
+        u.organization,
+        u.title,
+        u.expertise_status,
+        deskDisplay(u),
+      ]
+        .map((v) => String(v || "").toLowerCase())
+        .join(" ")
+        .includes(term)
+    );
+  }
   if (!users.length) {
-    list.innerHTML = `<p class="text-sm text-[#e5e2e1]/55">No matching profiles found.</p>`;
+    list.innerHTML = `<p class="text-sm text-[#e5e2e1]/55">No matching people.</p>`;
     return;
   }
   list.innerHTML = `
       <div class="steward-user-table">
         ${users
           .map((u) => {
+            const roleId = u.role === "admin" ? "admin" : "user";
             const roleSelect = roleOptions
               .map(
                 (r) =>
-                  `<option value="${escapeAttr(r)}"${u.role === r ? " selected" : ""}>${escapeHtml(r)}</option>`
+                  `<option value="${escapeAttr(r.id)}"${roleId === r.id ? " selected" : ""}>${escapeHtml(r.label)}</option>`
               )
               .join("");
+            const xp = u.expertise_status || "unverified";
             return `
-          <article class="steward-user-row" data-user-id="${escapeAttr(u.id)}">
+          <article class="steward-user-row" data-user-id="${escapeAttr(u.id)}" data-current-role="${escapeAttr(roleId)}">
             <div>
-              <p class="steward-user-email">${escapeHtml(u.email || u.username || u.id)}</p>
+              <p class="steward-user-name">${escapeHtml(memberDisplayName(u))}</p>
               <p class="steward-user-meta text-xs">
                 ${u.disabled ? "<span class='steward-chip steward-chip--flag'>disabled</span> " : ""}
-                ${escapeHtml(u.username || "—")} · ${escapeHtml(u.id.slice(0, 8))}…
+                ${
+                  roleId === "admin"
+                    ? `<span class="steward-chip">steward</span> `
+                    : ""
+                }
+                <span class="steward-chip">${escapeHtml(xp)}</span>
+                ${escapeHtml(u.title || "no title")} · ${escapeHtml(deskDisplay(u))}
               </p>
+              <p class="steward-user-email">${escapeHtml(u.email || u.id)}</p>
             </div>
             <div class="steward-user-actions">
-              <select data-role class="steward-field steward-field--compact">${roleSelect}</select>
-              <button type="button" data-act="save-role" class="btn-primary text-sm">Set role</button>
+              <select data-role class="steward-field steward-field--compact" aria-label="Workspace">${roleSelect}</select>
+              <button type="button" data-act="save-role" class="btn-primary text-sm">Save</button>
               <button type="button" data-act="toggle-disable" class="btn-ghost text-sm">
                 ${u.disabled ? "Enable" : "Disable"}
               </button>
@@ -769,12 +1012,30 @@ function renderUsers() {
     const id = row.dataset.userId;
     row.querySelector('[data-act="save-role"]')?.addEventListener("click", async () => {
       const role = row.querySelector("[data-role]")?.value;
+      const current = row.dataset.currentRole;
+      if (role === "admin" && current !== "admin") {
+        if (
+          !window.confirm(
+            "Promote this account to Archive Steward? They will see Queue, Firehose, and Expertise."
+          )
+        ) {
+          return;
+        }
+      }
+      if (role === "user" && current === "admin") {
+        if (!window.confirm("Remove Archive Steward access for this account?")) {
+          return;
+        }
+      }
       try {
         await apiFetch(`/admin/users/${id}/role`, {
           method: "POST",
           body: JSON.stringify({ role }),
         });
-        showMsg(`Role set to ${role}`, "ok");
+        showMsg(
+          role === "admin" ? "Archive Steward access granted" : "Now a Member",
+          "ok"
+        );
         await loadUsers();
       } catch (err) {
         showMsg(err.message, "warn");
@@ -799,17 +1060,117 @@ function renderUsers() {
   });
 }
 
+/* ─── Expertise ─────────────────────────────────────────── */
+
+async function mountExpertise(panel) {
+  panel.innerHTML = `
+    <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+      <h2 class="text-xl font-semibold text-[#ffb779]">Expertise</h2>
+      <button type="button" id="xp-refresh" class="btn-ghost text-sm">Refresh</button>
+    </div>
+    <p class="text-sm text-[#e5e2e1]/60 mb-4 max-w-2xl">
+      Confirm or reject org+desk claims. Checkable work-email proofs can close coverage on
+      non-sensitive desks. Law and health need a confirm. This is not a license.
+    </p>
+    <div id="xp-list" class="space-y-3">Loading claims…</div>
+  `;
+  document.getElementById("xp-refresh")?.addEventListener("click", () =>
+    loadExpertise()
+  );
+  await loadExpertise();
+}
+
+async function loadExpertise() {
+  const list = document.getElementById("xp-list");
+  if (!list) return;
+  try {
+    const data = await apiFetch("/admin/expertise");
+    expertiseClaims = data.claims || [];
+    if (!expertiseClaims.length) {
+      list.innerHTML = `<p class="text-sm text-[#e5e2e1]/55">No org briefs waiting. Coverage stays open until a checkable or confirmed claim lands.</p>`;
+      return;
+    }
+    list.innerHTML = expertiseClaims
+      .map((row) => {
+        const desk = domainLabel(row.desk) || "Unspecified desk";
+        return `
+        <article class="steward-xp-row" data-user="${escapeAttr(row.user_id)}" data-org="${escapeAttr(row.organization)}" data-desk="${escapeAttr(row.desk || "")}">
+          <div>
+            <p class="font-semibold text-[#ffb779]">${escapeHtml(row.organization)}</p>
+            <p class="text-xs text-[#e5e2e1]/55 mt-1">
+              ${escapeHtml(row.email || row.user_id?.slice(0, 8) || "member")}
+              · ${escapeHtml(row.title || "role n/a")}
+              · ${escapeHtml(desk)}
+              · ${escapeHtml(row.status)}
+              · ${row.already_served || 0} already-served
+            </p>
+            ${
+              row.topics?.length
+                ? `<p class="text-xs text-[#e5e2e1]/45 mt-1">${escapeHtml(row.topics.join(" · "))}</p>`
+                : ""
+            }
+            ${
+              row.public_profile_url
+                ? `<p class="text-xs mt-1"><a class="text-[#43e2d2]" href="${escapeAttr(row.public_profile_url)}" target="_blank" rel="noopener">Public profile</a></p>`
+                : ""
+            }
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button type="button" data-xp="confirmed" class="btn-primary text-sm">Confirm</button>
+            <button type="button" data-xp="rejected" class="btn-ghost text-sm">Reject</button>
+          </div>
+        </article>`;
+      })
+      .join("");
+    list.querySelectorAll(".steward-xp-row").forEach((row) => {
+      row.querySelectorAll("[data-xp]").forEach((btn) => {
+        btn.addEventListener("click", () => void onExpertise(row, btn.dataset.xp));
+      });
+    });
+  } catch (err) {
+    list.innerHTML = `<p class="text-[#ffb779]">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+async function onExpertise(row, status) {
+  const reason =
+    status === "rejected"
+      ? window.prompt("Reject reason (optional)") || actionReason
+      : actionReason;
+  try {
+    await apiFetch("/admin/expertise", {
+      method: "POST",
+      body: JSON.stringify({
+        userId: row.dataset.user,
+        organization: row.dataset.org,
+        desk: row.dataset.desk,
+        status,
+        reason: reason || undefined,
+      }),
+    });
+    emitDataChanged("admin");
+    showMsg(status === "confirmed" ? "Org coverage confirmed" : "Claim rejected", "ok");
+    await loadExpertise();
+  } catch (err) {
+    showMsg(err.message, "warn");
+  }
+}
+
 /* ─── Scraping ──────────────────────────────────────────── */
 
 async function mountScrape(panel) {
   panel.innerHTML = `
     <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
-      <h2 class="text-xl font-semibold text-[#ffb779]">Case scraping</h2>
+      <h2 class="text-xl font-semibold text-[#ffb779]">Firehose ingest</h2>
       <div class="flex gap-2">
         <button type="button" id="scrape-refresh" class="btn-ghost text-sm">Refresh</button>
-        <button type="button" id="scrape-run" class="btn-primary text-sm">Run ingest scrape</button>
+        <button type="button" id="scrape-run" class="btn-primary text-sm">Run firehose</button>
       </div>
     </div>
+    <p class="text-sm text-[#e5e2e1]/60 mb-4 max-w-2xl">
+      Steward-only HN/Reddit firehose. Community Prospector searches a specific problem and
+      does not run this job.
+    </p>
     <div id="scrape-status" class="steward-context mb-4">Loading…</div>
     <h3 class="text-sm font-semibold text-[#ffb779] mb-2">Recent ingest signals</h3>
     <div id="scrape-precase" class="steward-precase">Loading…</div>
@@ -840,7 +1201,7 @@ async function mountScrape(panel) {
     } finally {
       if (btn) {
         btn.disabled = false;
-        btn.textContent = "Run ingest scrape";
+        btn.textContent = "Run firehose";
       }
     }
   });
@@ -867,10 +1228,11 @@ async function loadScrape() {
           }
         </p>
         <p class="text-xs text-[#e5e2e1]/45 mt-2">
-          Mode is controlled by <code>SCRAPE_PUBLISH_MODE</code> (pending = community confirm; auto = immediate matrix).
+          Mode is <code>SCRAPE_PUBLISH_MODE</code> (pending = community confirm on a desk; auto = immediate matrix).
+          New rows still need a desk — repair domain if the classifier missed.
         </p>`;
     }
-    const rows = (data.precase || []).slice(0, 20);
+    const rows = (data.precase || []).slice(0, 40);
     if (precase) {
       if (!rows.length) {
         precase.innerHTML = `<p class="text-sm text-[#e5e2e1]/55">No precase signals yet.</p>`;
@@ -882,13 +1244,78 @@ async function loadScrape() {
                 const reason = p.rejection_reason
                   ? ` — ${escapeHtml(p.rejection_reason)}`
                   : "";
-                return `<li><span class="steward-chip">${escapeHtml(p.ai_status || "pending")}</span> ${escapeHtml(p.title || "Untitled")}${reason}</li>`;
+                const desk = p.predicted_desk || "civic";
+                return `<li data-permalink="${escapeAttr(p.permalink || "")}">
+                  <div>
+                    <span class="steward-chip">${escapeHtml(p.ai_status || "pending")}</span>
+                    ${escapeHtml(p.title || "Untitled")}${reason}
+                    <p class="text-xs text-[#e5e2e1]/45 mt-1">Predicted desk · ${escapeHtml(domainLabel(desk))}</p>
+                  </div>
+                  <div class="steward-precase-actions">
+                    <select data-desk class="steward-field steward-field--compact">${deskOptions(desk)}</select>
+                    <button type="button" data-pre="promote" class="btn-primary text-sm">Promote</button>
+                    <button type="button" data-pre="reject" class="btn-ghost text-sm">Reject</button>
+                    ${
+                      p.case_id
+                        ? `<button type="button" data-pre="open" data-case="${escapeAttr(p.case_id)}" class="btn-ghost text-sm">Open pending</button>`
+                        : ""
+                    }
+                  </div>
+                </li>`;
               })
               .join("")}
           </ul>`;
+        precase.querySelectorAll("[data-pre]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const li = btn.closest("li");
+            void onPrecase(
+              btn.dataset.pre,
+              li?.dataset.permalink,
+              li?.querySelector("[data-desk]")?.value,
+              btn.dataset.case
+            );
+          });
+        });
       }
     }
   } catch (err) {
     if (status) status.innerHTML = `<p class="text-[#ffb779]">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+async function onPrecase(act, permalink, domain, caseId) {
+  try {
+    if (act === "open") {
+      currentFilter = "all";
+      searchQuery = caseId || "";
+      navigate("admin", { section: "queue" });
+      return;
+    }
+    if (act === "reject") {
+      await apiFetch("/admin/precase/reject", {
+        method: "POST",
+        body: JSON.stringify({ permalink, reason: actionReason || undefined }),
+      });
+      showMsg("Signal rejected", "ok");
+    } else if (act === "promote") {
+      const result = await apiFetch("/admin/precase/promote", {
+        method: "POST",
+        body: JSON.stringify({
+          permalink,
+          domain,
+          reason: actionReason || undefined,
+        }),
+      });
+      showMsg(
+        result.status === "exists"
+          ? "Already in the pending queue"
+          : `Promoted to ${domainLabel(result.domain || domain)}`,
+        "ok"
+      );
+    }
+    emitDataChanged("admin");
+    await loadScrape();
+  } catch (err) {
+    showMsg(err.message, "warn");
   }
 }

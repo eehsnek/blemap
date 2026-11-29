@@ -4,9 +4,11 @@ import {
   normalizeSubmitText,
 } from "../lib/normalizeSubmitText.js";
 import { classifyMatches } from "../services/caseSimilarity.js";
-
-const LAW_KEYWORDS = /\b(court|lawyer|legal|sue|tenant|landlord|contract)\b/i;
-const MED_KEYWORDS = /\b(doctor|hospital|diagnosis|medicine|symptom|prescription)\b/i;
+import {
+  canonicalDomain,
+  classifyProblem,
+  sensitiveDomain,
+} from "../../shared/taxonomy.js";
 
 function wordCount(text) {
   return text.trim().split(/\s+/).filter(Boolean).length;
@@ -47,14 +49,6 @@ function buildRejectionCoach(text) {
   return { suggestions, expandPrompt, rejectionReason };
 }
 
-function detectDomain(text) {
-  if (LAW_KEYWORDS.test(text)) return "law";
-  if (MED_KEYWORDS.test(text)) return "medicine";
-  if (/\b(app|software|api|code|server)\b/i.test(text)) return "tech";
-  if (/\b(bank|fee|loan|credit)\b/i.test(text)) return "finance";
-  return "general";
-}
-
 const PROBLEM_CUE =
   /\b(because|cannot|can't|won't|unable|refus|harm|fail|broken|delay|unfair|denied|stuck|problem|issue|no one|nobody|dispute|withheld|hidden fees?)\b/i;
 const JUNK_LEAD = /^(lorem ipsum|asdf|test test|aaaa|xxxx)/i;
@@ -93,7 +87,8 @@ function heuristicAnalyze(text, existingCases = [], opts = {}) {
     };
   }
 
-  const domain = detectDomain(trimmed);
+  const classified = classifyProblem(trimmed);
+  const domain = classified.domain;
   const words = trimmed.split(/\s+/).filter((w) => w.length > 3);
   const topic = words.slice(0, 6).join(" ").slice(0, 80) || "Untitled problem";
   const summary =
@@ -111,10 +106,9 @@ function heuristicAnalyze(text, existingCases = [], opts = {}) {
       ) ?? null;
   }
 
-  const pain_level =
-    domain === "law" || domain === "medicine"
-      ? 0.75
-      : Math.min(0.35 + wordCount / 80, 0.95);
+  const pain_level = sensitiveDomain(domain)
+    ? 0.75
+    : Math.min(0.35 + wordCount / 80, 0.95);
 
   if (opts.strict && (JUNK_LEAD.test(trimmed) || !PROBLEM_CUE.test(trimmed))) {
     const coach = buildRejectionCoach(trimmed);
@@ -138,13 +132,15 @@ function heuristicAnalyze(text, existingCases = [], opts = {}) {
     structured: {
       topic,
       summary,
-      category: domain === "general" ? "community" : domain,
+      category: classified.category,
       domain,
+      domain_secondary: classified.domain_secondary,
+      discipline: classified.discipline,
       pain_level,
       cta_text:
-        "A prospector can claim this case and propose a structured path to resolution.",
-      disclaimer: ["law", "medicine"].includes(domain) ? DISCLAIMER : null,
-      sensitivity: ["law", "medicine"].includes(domain) ? "high" : "low",
+        "Operators can watch this cluster, add an expert opinion, or pursue it as a product.",
+      disclaimer: sensitiveDomain(domain) ? DISCLAIMER : null,
+      sensitivity: sensitiveDomain(domain) ? "high" : "low",
     },
   };
 }
@@ -162,7 +158,7 @@ async function geminiAnalyze(text, existingCases) {
   const prompt = `You validate problem submissions for BleMap.
 Return ONLY valid JSON with keys:
 isValid (boolean), rejectionMessage (string|null), isDuplicate (boolean), duplicateCaseId (string|null),
-structured: { topic, summary, category, domain (general|law|medicine|tech|finance), pain_level (0-1), cta_text, disclaimer (string|null), sensitivity (low|high) }.
+structured: { topic, summary, category, domain (law|health|housing|finance|work|tech|civic), domain_secondary (same or null), discipline (short slug), pain_level (0-1), cta_text, disclaimer (string|null), sensitivity (low|high) }.
 
 Existing cases: ${JSON.stringify(caseList)}
 User submission: ${JSON.stringify(text)}`;
@@ -190,7 +186,26 @@ User submission: ${JSON.stringify(text)}`;
     const match = existingCases.find((c) => c.id === parsed.duplicateCaseId);
     parsed.duplicateCase = match ?? null;
   }
+  if (parsed.structured) {
+    parsed.structured = canonicalizeStructured(parsed.structured, text);
+  }
   return parsed;
+}
+
+function canonicalizeStructured(structured, text) {
+  const fallback = classifyProblem(text);
+  const domain = canonicalDomain(structured?.domain) || fallback.domain;
+  const secondary =
+    canonicalDomain(structured?.domain_secondary) || fallback.domain_secondary;
+  return {
+    ...structured,
+    domain,
+    domain_secondary: secondary && secondary !== domain ? secondary : null,
+    discipline: structured?.discipline || fallback.discipline,
+    category: structured?.category || domain,
+    disclaimer: sensitiveDomain(domain) ? DISCLAIMER : structured?.disclaimer ?? null,
+    sensitivity: sensitiveDomain(domain) ? "high" : structured?.sensitivity || "low",
+  };
 }
 
 function enrichRejection(result, originalText) {

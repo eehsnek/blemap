@@ -1,5 +1,31 @@
+import {
+  canonicalDomain,
+  caseMatchesDesk,
+  classifyProblem,
+  deskLine,
+  sensitiveDomain,
+} from "../../shared/taxonomy.js";
+
 const SCRAPE_SOURCES = new Set(["hackernews", "reddit", "ingest", "scrape"]);
-const SENSITIVE = new Set(["law", "medicine"]);
+
+export function isScrapeSource(source) {
+  return SCRAPE_SOURCES.has(String(source || "").toLowerCase());
+}
+
+/** Unsorted domain, or civic firehose rows that still need an operator desk. */
+export function caseNeedsDesk(caseItem = {}) {
+  const raw = String(caseItem.domain || "").trim();
+  const desk = canonicalDomain(raw);
+  if (!desk) return true;
+  if (
+    desk === "civic" &&
+    isScrapeSource(caseItem.source) &&
+    !caseItem.desk_classified_at
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export function summarizeCases(cases = []) {
   const summary = {
@@ -8,23 +34,36 @@ export function summarizeCases(cases = []) {
     published: 0,
     archived: 0,
     claimed: 0,
+    pursued: 0,
+    covered: 0,
+    uncovered: 0,
     scrapePending: 0,
+    needsDesk: 0,
     sensitive: 0,
     flagged: 0,
+    byDesk: {},
   };
   for (const c of cases) {
     if (c.status === "pending") summary.pending += 1;
     if (c.status === "published") summary.published += 1;
     if (c.status === "archived") summary.archived += 1;
-    if (c.claimed_by) summary.claimed += 1;
+    if (c.claimed_by) {
+      summary.claimed += 1;
+      summary.pursued += 1;
+    }
+    if (c.has_solution) summary.covered += 1;
+    else if (c.status === "published" && !c.flagged) summary.uncovered += 1;
     if (c.flagged) summary.flagged += 1;
-    if (
-      c.status === "pending" &&
-      SCRAPE_SOURCES.has(String(c.source || "").toLowerCase())
-    ) {
+    const deskId = canonicalDomain(c.domain) || "unsorted";
+    summary.byDesk[deskId] = (summary.byDesk[deskId] || 0) + 1;
+    if (c.status === "pending" && isScrapeSource(c.source)) {
       summary.scrapePending += 1;
     }
-    if (SENSITIVE.has(String(c.domain || "").toLowerCase())) {
+    if (caseNeedsDesk(c)) summary.needsDesk += 1;
+    if (
+      (c.status === "pending" || Boolean(c.flagged)) &&
+      (sensitiveDomain(c.domain) || sensitiveDomain(c.domain_secondary))
+    ) {
       summary.sensitive += 1;
     }
   }
@@ -35,18 +74,30 @@ export function filterCases(cases, filter) {
   switch (filter) {
     case "pending":
       return cases.filter((c) => c.status === "pending");
+    case "desk":
+      return cases.filter((c) => caseNeedsDesk(c));
     case "scrape":
       return cases.filter(
         (c) =>
           c.status === "pending" &&
-          SCRAPE_SOURCES.has(String(c.source || "").toLowerCase())
+          isScrapeSource(c.source)
       );
     case "sensitive":
-      return cases.filter((c) =>
-        SENSITIVE.has(String(c.domain || "").toLowerCase())
+      return cases.filter(
+        (c) =>
+          (c.status === "pending" || Boolean(c.flagged)) &&
+          (sensitiveDomain(c.domain) || sensitiveDomain(c.domain_secondary))
       );
     case "claimed":
+    case "pursued":
       return cases.filter((c) => Boolean(c.claimed_by));
+    case "covered":
+      return cases.filter((c) => Boolean(c.has_solution));
+    case "uncovered":
+      return cases.filter(
+        (c) =>
+          c.status === "published" && !c.has_solution && !c.flagged
+      );
     case "hidden":
     case "archived":
       return cases.filter((c) => c.status === "archived");
@@ -64,14 +115,18 @@ export function casePriority(caseItem = {}) {
   const archived = caseItem.status === "archived";
   const flagged = Boolean(caseItem.flagged);
   const claimed = Boolean(caseItem.claimed_by);
-  const sensitive = SENSITIVE.has(String(caseItem.domain || "").toLowerCase());
-  const scrape = SCRAPE_SOURCES.has(String(caseItem.source || "").toLowerCase());
+  const needsDesk = caseNeedsDesk(caseItem);
+  const sensitive =
+    sensitiveDomain(caseItem.domain) ||
+    sensitiveDomain(caseItem.domain_secondary);
+  const scrape = isScrapeSource(caseItem.source);
   const confirmationsRequired = Number(caseItem.confirmations_required) || 5;
   const confirmationCount = Number(caseItem.confirmation_count) || 0;
   const confirmationGap = Math.max(0, confirmationsRequired - confirmationCount);
 
   let score = 0;
   if (flagged) score += 1000;
+  if (needsDesk) score += 900;
   if (pending) score += 700;
   if (scrape && pending) score += 120;
   if (sensitive) score += 80;
@@ -81,10 +136,11 @@ export function casePriority(caseItem = {}) {
 
   let label = "Routine";
   if (flagged) label = "Flagged";
-  else if (pending && scrape) label = "Scrape triage";
+  else if (needsDesk) label = "Needs a desk";
+  else if (pending && scrape) label = "Firehose triage";
   else if (pending && sensitive) label = "Sensitive review";
   else if (pending) label = "Needs publish";
-  else if (claimed) label = "Claimed follow-up";
+  else if (claimed) label = "Pursued follow-up";
   else if (archived) label = "Hidden";
 
   return { score, label };
@@ -124,6 +180,11 @@ export function sortCases(cases = [], sort = "priority") {
 }
 
 /** Case-insensitive topic/summary/id search for Steward desk. */
+export function applyDeskFilter(cases, deskId) {
+  if (!deskId) return cases;
+  return cases.filter((c) => caseMatchesDesk(c, deskId));
+}
+
 export function searchCases(cases, q) {
   const term = String(q || "")
     .trim()
@@ -135,8 +196,11 @@ export function searchCases(cases, q) {
       c.topic,
       c.summary,
       c.domain,
-      c.source,
+      c.domain_secondary,
+      c.discipline,
       c.category,
+      c.source,
+      deskLine(c),
     ]
       .map((v) => String(v || "").toLowerCase())
       .join(" ");
@@ -156,6 +220,8 @@ const EDITABLE = new Set([
   "topic",
   "summary",
   "domain",
+  "domain_secondary",
+  "discipline",
   "category",
   "cta_text",
 ]);
@@ -169,8 +235,25 @@ export function pickAdminEdits(body = {}) {
     if (key === "topic" && !val) {
       return { error: "topic cannot be empty", status: 400 };
     }
-    if (key === "domain" && val) {
-      patch.domain = val.toLowerCase();
+    if (key === "domain") {
+      const id = canonicalDomain(val);
+      if (!id) return { error: "Unknown desk", status: 400 };
+      patch.domain = id;
+      patch.desk_classified_at = new Date().toISOString();
+      continue;
+    }
+    if (key === "domain_secondary") {
+      if (!val) {
+        patch.domain_secondary = null;
+        continue;
+      }
+      const id = canonicalDomain(val);
+      if (!id) return { error: "Unknown secondary desk", status: 400 };
+      patch.domain_secondary = id;
+      continue;
+    }
+    if (key === "discipline") {
+      patch.discipline = val ? val.slice(0, 80) : null;
       continue;
     }
     patch[key] = val;
@@ -179,4 +262,15 @@ export function pickAdminEdits(body = {}) {
     return { error: "No editable fields provided", status: 400 };
   }
   return { patch };
+}
+
+export function decoratePrecase(rows = []) {
+  return rows.map((r) => {
+    const guess = classifyProblem(`${r.title || ""} ${r.subreddit || ""}`);
+    return {
+      ...r,
+      predicted_desk: guess.domain,
+      predicted_discipline: guess.discipline,
+    };
+  });
 }

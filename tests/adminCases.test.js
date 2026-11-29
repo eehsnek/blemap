@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyDeskFilter,
+  caseNeedsDesk,
   casePriority,
   filterCases,
   sortCases,
@@ -48,33 +50,56 @@ const FIXTURE = [
     summary: "junk",
     claimed_by: null,
   },
+  {
+    id: "5",
+    status: "pending",
+    source: "hackernews",
+    domain: "civic",
+    topic: "Unsorted HN thread",
+    summary: "generic civic scrape",
+    claimed_by: null,
+  },
 ];
 
 test("summarizeCases counts steward pulse buckets", () => {
   const s = summarizeCases(FIXTURE);
-  assert.equal(s.total, 4);
-  assert.equal(s.pending, 2);
+  assert.equal(s.total, 5);
+  assert.equal(s.pending, 3);
   assert.equal(s.published, 1);
   assert.equal(s.archived, 1);
   assert.equal(s.claimed, 1);
-  assert.equal(s.scrapePending, 1);
-  assert.equal(s.sensitive, 2);
+  assert.equal(s.pursued, 1);
+  assert.equal(s.scrapePending, 2);
+  assert.equal(s.sensitive, 1);
+  assert.ok(s.needsDesk >= 1);
 });
 
 test("filterCases supports steward tabs", () => {
-  assert.equal(filterCases(FIXTURE, "pending").length, 2);
+  assert.equal(filterCases(FIXTURE, "pending").length, 3);
   assert.equal(filterCases(FIXTURE, "scrape")[0].id, "1");
-  assert.equal(filterCases(FIXTURE, "sensitive").length, 2);
+  assert.equal(filterCases(FIXTURE, "sensitive").length, 1);
   assert.equal(filterCases(FIXTURE, "claimed")[0].id, "3");
+  assert.equal(filterCases(FIXTURE, "pursued")[0].id, "3");
   assert.equal(filterCases(FIXTURE, "hidden")[0].id, "4");
   assert.equal(filterCases(FIXTURE, "flagged").length, 0);
-  assert.equal(filterCases(FIXTURE, "all").length, 4);
+  assert.equal(filterCases(FIXTURE, "all").length, 5);
+  assert.ok(filterCases(FIXTURE, "desk").some((c) => c.id === "5"));
+  assert.equal(caseNeedsDesk(FIXTURE[4]), true);
 });
 
 test("searchCases matches topic and domain", () => {
   assert.equal(searchCases(FIXTURE, "deposit").length, 1);
   assert.equal(searchCases(FIXTURE, "law")[0].id, "2");
-  assert.equal(searchCases(FIXTURE, "").length, 4);
+  assert.equal(searchCases(FIXTURE, "").length, 5);
+});
+
+test("applyDeskFilter includes secondary desk", () => {
+  const rows = [
+    { id: "a", domain: "housing", domain_secondary: "law" },
+    { id: "b", domain: "tech" },
+  ];
+  assert.equal(applyDeskFilter(rows, "law")[0].id, "a");
+  assert.equal(applyDeskFilter(rows, "tech")[0].id, "b");
 });
 
 test("casePriority and sortCases surface urgent moderation work first", () => {
@@ -119,7 +144,19 @@ test("casePriority and sortCases surface urgent moderation work first", () => {
 
 test("pickAdminEdits and reason helpers", () => {
   const ok = pickAdminEdits({ topic: "Fixed title", domain: "Law" });
-  assert.deepEqual(ok.patch, { topic: "Fixed title", domain: "law" });
+  assert.equal(ok.patch.topic, "Fixed title");
+  assert.equal(ok.patch.domain, "law");
+  assert.ok(ok.patch.desk_classified_at);
+  const medicine = pickAdminEdits({
+    domain: "medicine",
+    domain_secondary: "law",
+    discipline: "clinical-safety",
+  });
+  assert.equal(medicine.patch.domain, "health");
+  assert.equal(medicine.patch.domain_secondary, "law");
+  assert.equal(medicine.patch.discipline, "clinical-safety");
+  assert.ok(medicine.patch.desk_classified_at);
+  assert.equal(pickAdminEdits({ domain: "not-a-desk" }).error, "Unknown desk");
   assert.equal(pickAdminEdits({ topic: "  " }).error, "topic cannot be empty");
   assert.equal(normalizeAdminReason("  hello   world  "), "hello world");
 });

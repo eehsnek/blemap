@@ -83,10 +83,13 @@ export function createSupabaseIngestionAdapter(supabase, fetchCasesQuery) {
         status: row.status,
         confirmation_count: row.confirmation_count,
         domain: row.domain,
+        domain_secondary: row.domain_secondary || null,
+        discipline: row.discipline || null,
         category: row.category,
         raw_input: row.raw_input,
         source: row.source,
         cta_text: row.cta_text,
+        submitted_by: row.submitted_by ?? null,
         created_at: new Date().toISOString(),
         ...(row.embedding ? { embedding: row.embedding } : {}),
       });
@@ -95,6 +98,7 @@ export function createSupabaseIngestionAdapter(supabase, fetchCasesQuery) {
       await logSupabaseCaseEvent(supabase, {
         caseId: id,
         eventType: "submitted",
+        actorId: row.actor_id || row.submitted_by || null,
         source: row.source ?? "scrape",
         metadata: { topic: row.topic, status: row.status },
       }).catch((err) => console.warn("case_events:", err.message));

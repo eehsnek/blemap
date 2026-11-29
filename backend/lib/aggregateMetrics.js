@@ -95,6 +95,7 @@ export function buildActivityFeed(opts = {}) {
       case_id: ev.case_id,
       topic: ev.topic ?? ev.metadata?.topic,
       source: ev.source ?? "user",
+      actor_id: ev.actor_id ?? ev.metadata?.actor_id ?? null,
       created_at: ev.created_at,
       metadata: ev.metadata ?? {},
     });
@@ -118,6 +119,7 @@ export function buildActivityFeed(opts = {}) {
       topic: c.topic,
       source: c.source ?? "user",
       status: c.status,
+      submitted_by: c.submitted_by ?? null,
       created_at: c.created_at,
     });
   }
@@ -131,30 +133,49 @@ export function buildActivityFeed(opts = {}) {
   return items.slice(0, limit);
 }
 
-export function formatActivityLabel(item) {
-  if (item.type === "scrape") {
-    return `Ingest: ${item.promoted ?? 0} promoted of ${item.scraped ?? 0} fetched`;
-  }
-  if (item.type === "case") {
-    return `New case: ${item.topic}`;
-  }
-  const labels = {
-    submitted: "Submitted",
-    confirmed: "Validated",
-    published: "Published to matrix",
-    pain_added: "Pain vote added",
-    pain_removed: "Pain vote removed",
-    claimed: "Case claimed",
-    unclaimed: "Case unclaimed",
-    solve_added: "Solution proposed",
-    solve_accepted: "Solution accepted",
-    solve_unaccepted: "Solution un-accepted",
-    marked_solved: "Marked solved",
-    merged_signal: "Signal merged",
-  };
-  const label = labels[item.event_type] ?? item.event_type;
-  const topic = item.topic ?? item.metadata?.topic;
-  return topic ? `${label}: ${topic}` : label;
+function activityGroupKey(item) {
+  if (item.type === "scrape") return `scrape:${item.created_at || ""}`;
+  if (item.type === "case") return `case:${item.case_id || item.topic}`;
+  return `event:${item.event_type}:${item.case_id || item.topic || ""}`;
 }
 
-export { MS_DAY, MS_WEEK };
+/**
+ * Collapse identical back-to-back events (same type + case) into one row with a count.
+ */
+export function digestActivity(items = []) {
+  const groups = new Map();
+  for (const item of items) {
+    const key = activityGroupKey(item);
+    const existing = groups.get(key);
+    const ts = item.created_at ? new Date(item.created_at).getTime() : 0;
+    if (!existing) {
+      groups.set(key, { ...item, count: 1, created_at: item.created_at });
+      continue;
+    }
+    existing.count += 1;
+    const prev = existing.created_at ? new Date(existing.created_at).getTime() : 0;
+    if (ts > prev) existing.created_at = item.created_at;
+  }
+  return [...groups.values()].sort((a, b) => {
+    const ta = a.created_at ? new Date(a.created_at).getTime() : 0;
+    const tb = b.created_at ? new Date(b.created_at).getTime() : 0;
+    return tb - ta;
+  });
+}
+
+export function relativeTime(iso, now = Date.now()) {
+  if (!iso) return "";
+  const t = new Date(iso).getTime();
+  if (!Number.isFinite(t)) return "";
+  const delta = Math.max(0, now - t);
+  const sec = Math.round(delta / 1000);
+  if (sec < 45) return "just now";
+  const min = Math.round(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.round(min / 60);
+  if (hr < 24) return `${hr}h ago`;
+  const day = Math.round(hr / 24);
+  return `${day}d ago`;
+}
+
+export { MS_WEEK };

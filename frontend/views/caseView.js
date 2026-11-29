@@ -3,6 +3,7 @@ import { apiFetch } from "../api.js";
 import { navigate } from "../router.js";
 import { escapeHtml } from "../util.js";
 import { emitDataChanged, onDataChanged, debounce } from "../lib/events.js";
+import { OPINION_STANCES } from "/shared/taxonomy.js";
 
 let currentCaseId = null;
 
@@ -35,10 +36,10 @@ function workflowStep(c) {
   const steps = [
     { id: "validate", label: "Validate", done: c.status !== "pending" || (c.confirmation_count ?? 0) > 0 },
     { id: "published", label: "Published", done: c.status === "published" },
-    { id: "claim", label: "Claim", done: Boolean(c.claimed_by) },
-    { id: "solve", label: "Propose solve", done: (c.solves || []).length > 0 },
-    { id: "accept", label: "Accept", done: hasAccepted },
-    { id: "resolved", label: "Green", done: c.lifecycle_state === "green" },
+    { id: "claim", label: "Pursue", done: Boolean(c.claimed_by) },
+    { id: "solve", label: "Expert notes", done: (c.solves || []).length > 0 },
+    { id: "accept", label: "In-market", done: hasAccepted || c.has_solution },
+    { id: "resolved", label: "Outcome", done: c.lifecycle_state === "green" },
   ];
   let current = 0;
   if (c.status === "pending") current = 0;
@@ -85,7 +86,7 @@ async function loadCaseDetails(id) {
       <div class="case-panel rounded-2xl p-6 border border-[#534438]/30 bg-[#201a16]">
         <h1 class="text-2xl font-bold text-[#ffb779] mb-2">${escapeHtml(c.topic)}</h1>
         <p class="text-[#e5e2e1]/80 mb-4">${escapeHtml(c.summary)}</p>
-        <p class="text-sm text-[#43e2d2] mb-2">${escapeHtml(c.domain)} · Gap ${c.gap_score} · ${escapeHtml((c.matrix_quadrant || "").replace(/_/g, " "))}</p>
+        <p class="text-sm text-[#43e2d2] mb-2">${escapeHtml(c.desk_line || c.domain_label || c.domain)} · Gap ${c.gap_score} · ${escapeHtml((c.matrix_quadrant || "").replace(/_/g, " "))}</p>
         ${gapHistory ? `<p class="text-xs text-[#43e2d2]/70 mb-4">Gap was ${gapHistory.was} → now ${gapHistory.now}</p>` : ""}
         ${c.disclaimer ? `<p class="text-sm text-[#43e2d2]/80 mb-4 border-l-2 border-[#43e2d2]/40 pl-3">${escapeHtml(c.disclaimer)}</p>` : ""}
         ${mergeCount > 0 ? `<p class="text-sm text-[#e5e2e1]/60 mb-4">+${mergeCount} signal${mergeCount > 1 ? "s" : ""} merged${firstLink ? ` · <a href="${escapeHtml(firstLink)}" target="_blank" rel="noopener" class="text-[#43e2d2] underline">source</a>` : ""}</p>` : ""}
@@ -126,31 +127,61 @@ async function loadCaseDetails(id) {
 
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
           <div class="stat-box"><span class="text-xs text-[#e5e2e1]/50">Pain</span><p class="text-xl font-bold text-[#ffb779]">${c.pain_count}</p></div>
-          <div class="stat-box"><span class="text-xs text-[#e5e2e1]/50">Solves</span><p class="text-xl font-bold">${c.solve_count}</p></div>
+          <div class="stat-box"><span class="text-xs text-[#e5e2e1]/50">Opinions</span><p class="text-xl font-bold">${c.solve_count}</p></div>
+          <div class="stat-box"><span class="text-xs text-[#e5e2e1]/50">Watching</span><p class="text-xl font-bold">${c.watch_count ?? 0}</p></div>
           <div class="stat-box"><span class="text-xs text-[#e5e2e1]/50">Status</span><p class="text-lg">${escapeHtml(c.lifecycle_state)}</p></div>
           <div class="stat-box"><span class="text-xs text-[#e5e2e1]/50">Source</span><p class="text-lg">${escapeHtml(c.source || "—")}</p></div>
         </div>
 
         <div class="flex flex-wrap gap-2 mb-8">
           ${isPending && user && !c.user_confirmed ? `<button type="button" id="validate-case" class="btn-primary">Validate</button>` : ""}
-          ${c.status === "published" && user ? `<button type="button" id="toggle-claim" class="btn-primary">${c.claimed_by === user.id ? "Unclaim" : "Claim"}</button>` : ""}
-          ${canManage ? `<button type="button" id="mark-solved" class="btn-secondary">Mark solved</button>` : ""}
+          ${c.status === "published" && user ? `<button type="button" id="toggle-watch" class="btn-secondary">${c.user_watched ? "Watching" : "Watch"}</button>` : ""}
+          ${c.status === "published" && user ? `<button type="button" id="toggle-claim" class="btn-primary">${c.claimed_by === user.id ? "Stop pursuing" : "Pursue"}</button>` : ""}
+          ${canManage ? `<button type="button" id="mark-solved" class="btn-ghost">Record outcome</button>` : ""}
           ${c.claimed_by === user?.id && c.status === "published" ? `<button type="button" id="view-matrix" class="btn-ghost">View on Matrix</button>` : ""}
         </div>
 
-        <h2 class="text-lg font-semibold mb-3">Solutions</h2>
+        <h2 class="text-lg font-semibold mb-3">Expert opinion</h2>
         <ul class="space-y-3 mb-4" id="solutions-list">
           ${(c.solves || []).map((s) => `
-            <li class="p-4 rounded-xl bg-[#13100d] border ${s.accepted ? "border-[#ffb779]/40" : "border-[#534438]/30"}">
-              <p>${escapeHtml(s.solve_text)}</p>
-              ${canManage ? (s.accepted
-                ? `<button type="button" class="btn-secondary mt-2 unaccept-solution" data-sid="${s.id}">Un-accept</button>`
-                : `<button type="button" class="btn-primary mt-2 accept-solution" data-sid="${s.id}">Accept</button>`) : ""}
-            </li>`).join("") || '<li class="text-[#e5e2e1]/50">No solutions yet.</li>'}
+            <li class="p-4 rounded-xl bg-[#13100d] border border-[#534438]/30">
+              <p class="text-xs uppercase tracking-wide text-[#43e2d2]/80">${escapeHtml(s.stance || "context")} · ${escapeHtml(s.capacity === "org" ? "Organization" : "Personal")}</p>
+              <p class="text-sm text-[#e5e2e1]/70 mt-1">${escapeHtml([s.affiliation_title, s.affiliation_org, s.years_experience != null ? `${s.years_experience}y` : null].filter(Boolean).join(" · ") || "Unaffiliated")}</p>
+              <p class="mt-2">${escapeHtml(s.solve_text)}</p>
+              ${s.profile_url ? `<p class="mt-2"><a class="text-[#43e2d2] text-sm underline" href="${escapeHtml(s.profile_url)}" target="_blank" rel="noopener">Proof / profile</a></p>` : ""}
+            </li>`).join("") || '<li class="text-[#e5e2e1]/50">No expert notes yet. Affiliation is required.</li>'}
         </ul>
-        <div id="solve-feedback" class="hidden mb-2 text-sm rounded-lg p-3 border border-[#534438]/40"></div>
-        <textarea id="solution-text" rows="3" class="w-full bg-[#13100d] border border-[#534438]/40 rounded px-3 py-2 text-white mb-2" placeholder="Propose a solution…"></textarea>
-        <button type="button" id="submit-solution" class="btn-primary">Submit solution</button>
+        ${user ? `
+        <form id="opinion-form" class="opinion-form space-y-3">
+          <label class="block text-sm">Stance
+            <select id="opinion-stance" class="mt-1 w-full bg-[#13100d] border border-[#534438]/40 rounded px-3 py-2">
+              ${OPINION_STANCES.map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.label)}</option>`).join("")}
+            </select>
+          </label>
+          <div class="grid sm:grid-cols-2 gap-3">
+            <label class="block text-sm">Role / title
+              <input id="opinion-title" class="mt-1 w-full bg-[#13100d] border border-[#534438]/40 rounded px-3 py-2" maxlength="80" placeholder="Tenant counsel" />
+            </label>
+            <label class="block text-sm">Organization
+              <input id="opinion-org" class="mt-1 w-full bg-[#13100d] border border-[#534438]/40 rounded px-3 py-2" maxlength="120" placeholder="Firm or company" />
+            </label>
+          </div>
+          <div class="grid sm:grid-cols-2 gap-3">
+            <label class="block text-sm">Years in this work
+              <input id="opinion-years" type="number" min="0" max="60" class="mt-1 w-full bg-[#13100d] border border-[#534438]/40 rounded px-3 py-2" />
+            </label>
+            <label class="block text-sm">Public profile (optional)
+              <input id="opinion-url" type="url" class="mt-1 w-full bg-[#13100d] border border-[#534438]/40 rounded px-3 py-2" placeholder="https://" />
+            </label>
+          </div>
+          <label class="flex items-center gap-2 text-sm">
+            <input type="checkbox" id="opinion-org-capacity" />
+            This is organization feedback, not only my personal view
+          </label>
+          <div id="solve-feedback" class="hidden mb-2 text-sm rounded-lg p-3 border border-[#534438]/40"></div>
+          <textarea id="solution-text" rows="4" class="w-full bg-[#13100d] border border-[#534438]/40 rounded px-3 py-2 text-white" placeholder="What do you see from your desk? Cite constraints, buyers, or in-market coverage."></textarea>
+          <button type="submit" id="submit-solution" class="btn-primary">Post expert opinion</button>
+        </form>` : `<p class="text-sm text-[#e5e2e1]/50">Sign in to add a named expert opinion.</p>`}
       </div>
     `;
 
@@ -206,15 +237,51 @@ function bindCaseActions(id, user) {
     navigate("matrix");
   });
 
-  document.getElementById("submit-solution")?.addEventListener("click", async () => {
-    const text = document.getElementById("solution-text").value.trim();
-    if (!text) return alert("Enter a solution.");
+  document.getElementById("opinion-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const text = document.getElementById("solution-text")?.value.trim();
     try {
-      await apiFetch(`/cases/${id}/solve`, {
+      await apiFetch(`/cases/${id}/opinion`, {
         method: "POST",
-        body: JSON.stringify({ solve_text: text }),
+        body: JSON.stringify({
+          solve_text: text,
+          stance: document.getElementById("opinion-stance")?.value,
+          affiliation_title: document.getElementById("opinion-title")?.value,
+          affiliation_org: document.getElementById("opinion-org")?.value,
+          years_experience: document.getElementById("opinion-years")?.value,
+          profile_url: document.getElementById("opinion-url")?.value,
+          capacity: document.getElementById("opinion-org-capacity")?.checked
+            ? "org"
+            : "personal",
+        }),
       });
-      emitDataChanged("solve");
+      emitDataChanged("opinion");
+      await loadCaseDetails(id);
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+
+  void apiFetch("/me")
+    .then((me) => {
+      if (!me) return;
+      const title = document.getElementById("opinion-title");
+      const org = document.getElementById("opinion-org");
+      const years = document.getElementById("opinion-years");
+      const url = document.getElementById("opinion-url");
+      if (title && me.title && !title.value) title.value = me.title;
+      if (org && me.organization && !org.value) org.value = me.organization;
+      if (years && me.years_experience != null && !years.value) {
+        years.value = String(me.years_experience);
+      }
+      if (url && me.public_profile_url && !url.value) url.value = me.public_profile_url;
+    })
+    .catch(() => {});
+
+  document.getElementById("toggle-watch")?.addEventListener("click", async () => {
+    try {
+      await apiFetch(`/cases/${id}/watch`, { method: "POST", body: "{}" });
+      emitDataChanged("watch");
       await loadCaseDetails(id);
     } catch (err) {
       alert(err.message);

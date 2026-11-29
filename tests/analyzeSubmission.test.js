@@ -43,5 +43,7 @@ test("accepts substantive problem", async () => {
   );
   assert.equal(r.isValid, true);
   assert.ok(r.structured.topic);
-  assert.equal(r.structured.domain, "law");
+  assert.equal(r.structured.domain, "housing");
+  assert.equal(r.structured.domain_secondary, "law");
+  assert.equal(r.structured.discipline, "tenancy");
 });

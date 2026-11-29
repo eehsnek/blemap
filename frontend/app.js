@@ -20,6 +20,7 @@ import {
   setAuthHint,
 } from "./lib/authSafety.js";
 import { matchLoginWorkspace } from "./lib/authWorkspace.js";
+import { initialsFromName } from "./util.js";
 
 const bootScreen = document.getElementById("boot-screen");
 const authScreen = document.getElementById("auth-screen");
@@ -43,6 +44,8 @@ const VIEW_LOADERS = {
   submit: () => import("./views/submitView.js"),
   matrix: () => import("./views/matrixView.js"),
   prospector: () => import("./views/prospectorView.js"),
+  profile: () => import("./views/profileView.js"),
+  settings: () => import("./views/settingsView.js"),
   admin: () => import("./views/adminView.js"),
   case: () => import("./views/caseView.js"),
 };
@@ -109,15 +112,20 @@ async function updateAuthStatus() {
   const {
     data: { user },
   } = await supabase.auth.getUser();
-  if (authStatus && user) {
-    authStatus.textContent = `Signed in as ${user.email}`;
-  }
+  let label = user?.email || "Signed in";
   try {
     const me = await apiFetch("/me");
     isAdmin = Boolean(me?.isAdmin);
+    label = me?.username || me?.email || label;
   } catch {
     isAdmin = false;
   }
+  if (authStatus) {
+    authStatus.textContent = label;
+    authStatus.title = user?.email || label;
+  }
+  const avatar = document.getElementById("account-avatar");
+  if (avatar) avatar.textContent = initialsFromName(label);
   updateAdminBadge();
 }
 
@@ -127,16 +135,22 @@ async function updateHealthBadge() {
     const res = await fetch("/health");
     const h = await res.json();
     const store = h.store || "?";
-    const sb = h.supabase?.configured ? "supabase" : "no-auth-cfg";
+    const connected = Boolean(h.supabase?.configured) && store === "supabase" && h.ok;
     const gem = h.gemini?.status || (h.gemini?.configured ? "gemini" : "no-gemini");
-    healthBadge.textContent = `${store} · ${sb}`;
+    healthBadge.textContent = connected
+      ? "Supabase connected"
+      : store === "memory"
+        ? "Env: local memory"
+        : "Store disconnected";
     healthBadge.title = `store=${store}; supabase.configured=${h.supabase?.configured}; gemini=${gem}; ok=${h.ok}`;
-    healthBadge.dataset.ok = h.ok ? "1" : "0";
+    healthBadge.dataset.ok = connected ? "1" : "0";
+    healthBadge.classList.toggle("health-badge--ok", connected);
     healthBadge.classList.toggle("health-badge--warn", !h.ok || store === "memory");
   } catch {
-    healthBadge.textContent = "health offline";
+    healthBadge.textContent = "Store disconnected";
     healthBadge.dataset.ok = "0";
     healthBadge.classList.add("health-badge--warn");
+    healthBadge.classList.remove("health-badge--ok");
   }
 }
 
@@ -205,10 +219,8 @@ async function renderRoute(route) {
       viewCleanup = await view.mount(mainContent, {
         section: route.params?.section || "queue",
       });
-    } else if (route.name === "home") {
-      viewCleanup = await view.mount(mainContent);
     } else {
-      viewCleanup = view.mount(mainContent);
+      viewCleanup = await view.mount(mainContent);
     }
     document.getElementById("js-error").style.display = "none";
   } catch (err) {
@@ -321,6 +333,50 @@ async function enterAuthenticatedApp({
   }
 
   await handleRouteChange(parseRoute());
+}
+
+async function handleSignOut() {
+  const wasAdminDesk = parseRoute().name === "admin";
+  closeAccountMenu();
+  await supabase.auth.signOut();
+  exitToAuth({ steward: wasAdminDesk });
+}
+
+function closeAccountMenu() {
+  const menu = document.getElementById("account-menu");
+  const chip = document.getElementById("account-chip");
+  menu?.classList.add("hidden");
+  chip?.setAttribute("aria-expanded", "false");
+}
+
+function wireAccountMenu() {
+  const chip = document.getElementById("account-chip");
+  const menu = document.getElementById("account-menu");
+  const wrap = document.getElementById("account-chip-wrap");
+  if (!chip || !menu || chip.dataset.wired === "1") return;
+  chip.dataset.wired = "1";
+
+  chip.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const willOpen = menu.classList.contains("hidden");
+    menu.classList.toggle("hidden", !willOpen);
+    chip.setAttribute("aria-expanded", willOpen ? "true" : "false");
+  });
+
+  menu.querySelectorAll("[data-account-route]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      closeAccountMenu();
+      navigate(btn.dataset.accountRoute);
+    });
+  });
+  document.getElementById("account-signout")?.addEventListener("click", () => {
+    void handleSignOut();
+  });
+
+  document.addEventListener("click", (e) => {
+    if (wrap && !wrap.contains(e.target)) closeAccountMenu();
+  });
 }
 
 function exitToAuth({ steward = false } = {}) {
@@ -476,11 +532,10 @@ async function init() {
       clearPasswordRecovery();
       void enterAuthenticatedApp({ forceAdmin: true });
     });
-    document.getElementById("signout-btn")?.addEventListener("click", async () => {
-      const wasAdminDesk = parseRoute().name === "admin";
-      await supabase.auth.signOut();
-      exitToAuth({ steward: wasAdminDesk });
+    document.getElementById("signout-btn")?.addEventListener("click", () => {
+      void handleSignOut();
     });
+    wireAccountMenu();
     return;
   }
 
@@ -521,11 +576,10 @@ async function init() {
     void enterAuthenticatedApp({ forceAdmin: true });
   });
 
-  document.getElementById("signout-btn")?.addEventListener("click", async () => {
-    const wasAdminDesk = parseRoute().name === "admin";
-    await supabase.auth.signOut();
-    exitToAuth({ steward: wasAdminDesk });
+  document.getElementById("signout-btn")?.addEventListener("click", () => {
+    void handleSignOut();
   });
+  wireAccountMenu();
 
   window.addEventListener("hashchange", () => {
     if (

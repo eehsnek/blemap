@@ -102,11 +102,6 @@ export async function applySession(supabase, tokens) {
   return { error: error?.message || null };
 }
 
-export function formatRetry(ms) {
-  const mins = Math.max(1, Math.ceil(Number(ms || 0) / 60000));
-  return `${mins} minute${mins === 1 ? "" : "s"}`;
-}
-
 const RESET_PREFILL_KEY = "blemap-reset-prefill";
 
 export function saveResetPrefill({ email = "", otp = "", local = false } = {}) {

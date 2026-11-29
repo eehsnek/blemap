@@ -88,6 +88,89 @@ export async function fetchSubredditPosts(subreddit, limit = 5) {
   );
 }
 
+function isRetryableSearchStatus(status) {
+  return status === 401 || status === 403 || status === 404 || status === 429;
+}
+
+function mapPullPushSubmissions(items) {
+  return (items ?? []).map((p) => ({
+    title: p.title,
+    permalink: p.permalink,
+    subreddit: p.subreddit_name_prefixed || (p.subreddit ? `r/${p.subreddit}` : null),
+    selftext: p.selftext?.slice(0, 800) ?? "",
+    source: "reddit",
+  }));
+}
+
+/**
+ * Search public Reddit posts for a user query.
+ * Official Reddit JSON is often blocked from servers (403/404); PullPush is the archive fallback.
+ * @param {string} query
+ * @param {number} [limit=8]
+ * @param {{ fetchImpl?: typeof fetch }} [opts]
+ */
+export async function searchReddit(query, limit = 8, opts = {}) {
+  const fetchImpl = opts.fetchImpl || fetch;
+  const q = String(query || "").trim();
+  if (!q) return [];
+  const token = await getRedditAccessToken().catch((err) => {
+    if (hasOAuthCreds()) throw err;
+    return null;
+  });
+  const encoded = encodeURIComponent(q);
+  const qs = `q=${encoded}&limit=${limit}&sort=relevance&type=link&raw_json=1`;
+  const attempts = [
+    ...(token
+      ? [
+          {
+            url: `https://oauth.reddit.com/search?${qs}`,
+            headers: buildHeaders(token),
+          },
+          {
+            url: `https://oauth.reddit.com/r/all/search?${qs}`,
+            headers: buildHeaders(token),
+          },
+        ]
+      : []),
+    {
+      url: `https://www.reddit.com/search.json?${qs}`,
+      headers: buildHeaders(null),
+    },
+    {
+      url: `https://old.reddit.com/search.json?${qs}`,
+      headers: buildHeaders(null),
+    },
+  ];
+
+  let lastStatus = 0;
+  for (const attempt of attempts) {
+    const res = await fetchImpl(attempt.url, { headers: attempt.headers });
+    lastStatus = res.status;
+    if (res.ok) {
+      const json = await res.json();
+      return mapPosts(json.data?.children);
+    }
+    if (!isRetryableSearchStatus(res.status)) {
+      throw new Error(`Reddit search failed: ${res.status}`);
+    }
+  }
+
+  const pullpush =
+    process.env.REDDIT_SEARCH_FALLBACK_URL ||
+    "https://api.pullpush.io/reddit/search/submission/";
+  const fallbackUrl = `${pullpush}?q=${encoded}&size=${limit}`;
+  const fallback = await fetchImpl(fallbackUrl, {
+    headers: { Accept: "application/json", "User-Agent": getRedditUserAgent() },
+  });
+  if (fallback.ok) {
+    const json = await fallback.json();
+    return mapPullPushSubmissions(json.data);
+  }
+  throw new Error(
+    `Reddit search failed: ${lastStatus}; archive fallback ${fallback.status}`
+  );
+}
+
 export async function scrapeAll(limitPerSub = 3) {
   const inserted = [];
   for (let i = 0; i < SUBREDDITS.length; i++) {

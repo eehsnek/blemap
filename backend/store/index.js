@@ -9,62 +9,33 @@ import {
 } from "../lib/aggregateMetrics.js";
 import { applyCaseFilters } from "../lib/caseFilters.js";
 import { logSupabaseCaseEvent } from "../lib/caseEvents.js";
+import { caseNeedsDesk, decoratePrecase } from "../lib/adminCases.js";
 import {
   CONFIRMATIONS_REQUIRED,
   enrichCase,
 } from "../lib/caseMetrics.js";
+import {
+  orgSlug,
+  stampOpinionExpertise,
+  verificationKey,
+  XP_CONFIRMED,
+  XP_REJECTED,
+} from "../lib/expertise.js";
+import { groupExpertiseClaims } from "../lib/expertiseQueue.js";
+import { promotePrecase, rejectPrecase } from "../ingestion/precaseActions.js";
+import { canonicalDomain } from "../../shared/taxonomy.js";
 import { randomUUID } from "node:crypto";
 import { createSupabaseIngestionAdapter } from "../ingestion/adapters/supabaseAdapter.js";
 import { runScrapeJob } from "../ingestion/runScrapeJob.js";
+import { promoteSignal } from "../ingestion/promoteSignal.js";
+import {
+  persistSubmitDraft,
+  loadSubmitDraft,
+  dropSubmitDraft,
+} from "../lib/submitDrafts.js";
+import { buildUserProfile } from "../lib/userProfile.js";
 
 const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
-
-async function persistSubmitDraft(supabase, draft) {
-  const { error } = await supabase.from("submit_drafts").upsert({
-    id: draft.id,
-    user_id: draft.user_id || null,
-    raw_input: draft.raw_input,
-    analysis: draft.analysis,
-    expires_at: new Date(draft.expiresAt).toISOString(),
-  });
-  if (error) throw error;
-}
-
-async function loadSubmitDraft(supabase, drafts, draftId) {
-  const mem = drafts.get(draftId);
-  if (mem) {
-    if (mem.expiresAt && mem.expiresAt < Date.now()) {
-      drafts.delete(draftId);
-    } else {
-      return mem;
-    }
-  }
-  const { data, error } = await supabase
-    .from("submit_drafts")
-    .select("id, user_id, raw_input, analysis, expires_at")
-    .eq("id", draftId)
-    .maybeSingle();
-  if (error || !data) return null;
-  if (data.expires_at && new Date(data.expires_at).getTime() < Date.now()) {
-    await supabase.from("submit_drafts").delete().eq("id", draftId);
-    return null;
-  }
-  const draft = {
-    id: data.id,
-    user_id: data.user_id,
-    raw_input: data.raw_input,
-    analysis: data.analysis,
-    embedding: null,
-    expiresAt: data.expires_at ? new Date(data.expires_at).getTime() : 0,
-  };
-  drafts.set(draftId, draft);
-  return draft;
-}
-
-async function dropSubmitDraft(supabase, drafts, draftId) {
-  drafts.delete(draftId);
-  await supabase.from("submit_drafts").delete().eq("id", draftId).catch(() => {});
-}
 
 function createSupabaseStore() {
   const url = process.env.SUPABASE_URL;
@@ -73,6 +44,28 @@ function createSupabaseStore() {
 
   const supabase = createClient(url, key);
   const drafts = new Map();
+  const schema = {
+    domainSecondary: true,
+    watches: true,
+    opinionCols: true,
+    expertise: true,
+  };
+
+  async function loadVerifications(userIds = []) {
+    if (!schema.expertise) return new Map();
+    let q = supabase.from("expertise_verifications").select("*");
+    if (userIds.length) q = q.in("user_id", [...new Set(userIds)]);
+    const { data, error } = await q;
+    if (error) {
+      schema.expertise = false;
+      return new Map();
+    }
+    const map = new Map();
+    for (const row of data || []) {
+      map.set(verificationKey(row.user_id, row.organization, row.desk), row);
+    }
+    return map;
+  }
 
   function ingestionAdapter() {
     return createSupabaseIngestionAdapter(supabase, fetchCasesQuery);
@@ -82,7 +75,8 @@ function createSupabaseStore() {
     let q = supabase.from("cases").select("*");
     if (filters.status) q = q.eq("status", filters.status);
     if (filters.publishedOnly) q = q.eq("status", "published");
-    if (filters.domain) q = q.eq("domain", filters.domain);
+    // Desk matching (primary + secondary + aliases) is applied in JS via
+    // applyCaseFilters so a missing domain_secondary column cannot 500.
     if (filters.lifecycle_state) q = q.eq("lifecycle_state", filters.lifecycle_state);
     if (filters.source) q = q.eq("source", filters.source);
     if (filters.q) {
@@ -112,7 +106,7 @@ function createSupabaseStore() {
     });
   }
 
-  async function enrichRow(c, userId, maxPainVal) {
+  async function enrichRow(c, userId, maxPainVal, verifications) {
     const { data: solves } = await supabase
       .from("solves")
       .select("*")
@@ -120,6 +114,8 @@ function createSupabaseStore() {
 
     let user_pained = false;
     let user_confirmed = false;
+    let user_watched = false;
+    let watch_count = 0;
     if (userId) {
       const { data: pv } = await supabase
         .from("case_pain_votes")
@@ -136,17 +132,44 @@ function createSupabaseStore() {
         .eq("user_id", userId)
         .maybeSingle();
       user_confirmed = Boolean(cv);
+
+      if (schema.watches) {
+        const { data: wv, error: wErr } = await supabase
+          .from("case_watches")
+          .select("case_id")
+          .eq("case_id", c.id)
+          .eq("user_id", userId)
+          .maybeSingle();
+        if (wErr && /case_watches/i.test(wErr.message)) schema.watches = false;
+        else user_watched = Boolean(wv);
+      }
+    }
+    if (schema.watches) {
+      const { count, error: cErr } = await supabase
+        .from("case_watches")
+        .select("case_id", { count: "exact", head: true })
+        .eq("case_id", c.id);
+      if (cErr && /case_watches/i.test(cErr.message)) schema.watches = false;
+      else watch_count = count ?? 0;
     }
 
     return enrichCase(
-      { ...c, user_pained, user_confirmed, solves: solves ?? [] },
-      { solves: solves ?? [], maxPain: maxPainVal }
+      {
+        ...c,
+        user_pained,
+        user_confirmed,
+        user_watched,
+        watch_count,
+        solves: solves ?? [],
+      },
+      { solves: solves ?? [], maxPain: maxPainVal, verifications }
     );
   }
 
   async function enrichAll(rows, userId) {
     const mp = await maxPain();
-    return Promise.all(rows.map((c) => enrichRow(c, userId, mp)));
+    const verifications = await loadVerifications();
+    return Promise.all(rows.map((c) => enrichRow(c, userId, mp, verifications)));
   }
 
   const store = {
@@ -181,7 +204,52 @@ function createSupabaseStore() {
         .eq("id", id)
         .maybeSingle();
       if (error || !c) return null;
-      return enrichRow(c, userId, await maxPain());
+      return enrichRow(
+        c,
+        userId,
+        await maxPain(),
+        await loadVerifications()
+      );
+    },
+
+    async getUserProfile(userId, account = {}) {
+      const cases = await enrichAll(await fetchCasesQuery(), userId);
+      const { data: confs } = await supabase
+        .from("case_confirmations")
+        .select("case_id")
+        .eq("user_id", userId);
+      const { data: userSolves } = await supabase
+        .from("solves")
+        .select("case_id, accepted, user_id, stance")
+        .eq("user_id", userId);
+      const { data: watchRows } = await supabase
+        .from("case_watches")
+        .select("case_id")
+        .eq("user_id", userId);
+      const { data: expert } = await supabase
+        .from("profiles")
+        .select(
+          "organization, title, years_experience, expertise_domain, public_profile_url"
+        )
+        .eq("id", userId)
+        .maybeSingle();
+      const verification = await this.getVerification(
+        userId,
+        expert?.organization || account.organization,
+        expert?.expertise_domain || account.expertise_domain
+      );
+      return buildUserProfile({
+        account: {
+          id: userId,
+          ...account,
+          ...(expert || {}),
+          verification,
+        },
+        cases,
+        confirmationIds: (confs || []).map((row) => row.case_id),
+        solves: userSolves || [],
+        watchedIds: (watchRows || []).map((row) => row.case_id),
+      });
     },
 
     async getRelatedCases(id, { limit = 5 } = {}) {
@@ -226,9 +294,7 @@ function createSupabaseStore() {
         expiresAt: Date.now() + DRAFT_TTL_MS,
       };
       drafts.set(draftId, draft);
-      await persistSubmitDraft(supabase, draft).catch((err) => {
-        console.warn("submit_drafts persist:", err.message);
-      });
+      await persistSubmitDraft(supabase, draft);
       return {
         draftId,
         ...analysis,
@@ -291,9 +357,7 @@ function createSupabaseStore() {
           })
         );
       }
-      const { data, error } = await supabase
-        .from("cases")
-        .insert({
+      const insertRow = {
           topic: s.topic,
           summary: s.summary,
           pain_count: Math.max(1, Math.round((s.pain_level ?? 0.5) * 10)),
@@ -301,6 +365,8 @@ function createSupabaseStore() {
           status: "pending",
           confirmation_count: 0,
           domain: s.domain,
+          domain_secondary: s.domain_secondary || null,
+          discipline: s.discipline || null,
           category: s.category,
           mode: "ai-assisted",
           raw_input: draft.raw_input,
@@ -308,9 +374,13 @@ function createSupabaseStore() {
           cta_text: s.cta_text,
           submitted_by: userId,
           ...(embedding ? { embedding } : {}),
-        })
-        .select()
-        .single();
+        };
+      let { data, error } = await supabase.from("cases").insert(insertRow).select().single();
+      if (error && /domain_secondary|discipline/i.test(error.message)) {
+        delete insertRow.domain_secondary;
+        delete insertRow.discipline;
+        ({ data, error } = await supabase.from("cases").insert(insertRow).select().single());
+      }
       if (error) throw error;
       await dropSubmitDraft(supabase, drafts, draftId);
       await logEvent({
@@ -462,22 +532,115 @@ function createSupabaseStore() {
       return { state: "claimed" };
     },
 
-    async addSolve(caseId, userId, solveText) {
+    async toggleWatch(caseId, userId) {
+      const c = await this.getCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      const { data: existing } = await supabase
+        .from("case_watches")
+        .select("case_id")
+        .eq("case_id", caseId)
+        .eq("user_id", userId)
+        .maybeSingle();
+      if (existing) {
+        await supabase
+          .from("case_watches")
+          .delete()
+          .eq("case_id", caseId)
+          .eq("user_id", userId);
+        await logEvent({ caseId, eventType: "unwatched", actorId: userId });
+        return { state: "unwatched" };
+      }
+      const { error } = await supabase
+        .from("case_watches")
+        .insert({ case_id: caseId, user_id: userId });
+      if (error) return { error: error.message, status: 400 };
+      await logEvent({ caseId, eventType: "watched", actorId: userId });
+      return { state: "watched" };
+    },
+
+    async updateExpertProfile(userId, patch = {}) {
+      const row = {
+        organization: patch.organization ?? null,
+        title: patch.title ?? null,
+        years_experience: patch.years_experience ?? null,
+        expertise_domain: patch.expertise_domain ?? null,
+        public_profile_url: patch.public_profile_url ?? null,
+      };
+      const { data, error } = await supabase
+        .from("profiles")
+        .update(row)
+        .eq("id", userId)
+        .select(
+          "organization, title, years_experience, expertise_domain, public_profile_url"
+        )
+        .maybeSingle();
+      if (error) return { error: error.message, status: 400 };
+      return data || row;
+    },
+
+    async addSolve(caseId, userId, solveText, extras = {}) {
       const c = await this.getCase(caseId);
       if (!c) return { error: "Case not found", status: 404 };
       const analysis = await analyzeSolve(solveText, c);
       if (solveAiEnforced() && !analysis.isRelevant) {
         return {
-          error: analysis.rejectionMessage || "Solution not relevant to this case",
+          error: analysis.rejectionMessage || "Opinion does not address this case",
           status: 422,
           analysis,
         };
       }
-      const { data: solve, error } = await supabase
+      const { data: expert } = await supabase
+        .from("profiles")
+        .select("organization, public_profile_url, expertise_domain")
+        .eq("id", userId)
+        .maybeSingle();
+      const desk = canonicalDomain(c.domain) || "";
+      const verification = await this.getVerification(
+        userId,
+        extras.affiliation_org || expert?.organization,
+        desk
+      );
+      const expertise_status =
+        extras.expertise_status ||
+        stampOpinionExpertise(
+          {
+            affiliation_org: extras.affiliation_org,
+            profile_url: extras.profile_url || expert?.public_profile_url,
+          },
+          {
+            email: extras.email,
+            organization: extras.affiliation_org || expert?.organization,
+            public_profile_url:
+              extras.profile_url || expert?.public_profile_url,
+            verification,
+          }
+        );
+      const insertRow = {
+        case_id: caseId,
+        user_id: userId,
+        solve_text: solveText,
+        stance: extras.stance || "context",
+        affiliation_title: extras.affiliation_title || null,
+        affiliation_org: extras.affiliation_org || null,
+        years_experience: extras.years_experience ?? null,
+        profile_url: extras.profile_url || null,
+        capacity: extras.capacity === "org" ? "org" : "personal",
+        expertise_status,
+      };
+      let { data: solve, error } = await supabase
         .from("solves")
-        .insert({ case_id: caseId, user_id: userId, solve_text: solveText })
+        .insert(insertRow)
         .select()
         .single();
+      if (error && /expertise_status/i.test(error.message)) {
+        schema.expertise = false;
+        delete insertRow.expertise_status;
+        ({ data: solve, error } = await supabase
+          .from("solves")
+          .insert(insertRow)
+          .select()
+          .single());
+      }
       if (error) throw error;
       await supabase
         .from("cases")
@@ -631,7 +794,7 @@ function createSupabaseStore() {
         .limit(5);
       const { data: recentCases } = await supabase
         .from("cases")
-        .select("id, topic, source, status, created_at")
+        .select("id, topic, source, status, submitted_by, created_at")
         .order("created_at", { ascending: false })
         .limit(10);
       return {
@@ -645,8 +808,128 @@ function createSupabaseStore() {
     },
 
     async getPrecaseFeed() {
-      const inserted = await ingestionAdapter().listPrecaseFeed(10);
+      const inserted = decoratePrecase(
+        await ingestionAdapter().listPrecaseFeed(40)
+      );
       return { inserted };
+    },
+
+    async adminRejectPrecase(permalink, _actorId, reason) {
+      return rejectPrecase(ingestionAdapter(), permalink, reason);
+    },
+
+    async adminPromotePrecase(permalink, actorId, patch = {}) {
+      return promotePrecase(ingestionAdapter(), permalink, {
+        domain: patch.domain,
+        discipline: patch.discipline,
+        actorId,
+      });
+    },
+
+    async getVerification(userId, organization, desk) {
+      if (!schema.expertise || !userId) return null;
+      const { data, error } = await supabase
+        .from("expertise_verifications")
+        .select("*")
+        .eq("user_id", userId)
+        .eq("organization", String(organization || "").trim())
+        .eq("desk", canonicalDomain(desk) || "")
+        .maybeSingle();
+      if (error) {
+        schema.expertise = false;
+        return null;
+      }
+      return data || null;
+    },
+
+    async listExpertiseQueue() {
+      const { data: solveRows, error } = await supabase
+        .from("solves")
+        .select(
+          "id, case_id, user_id, stance, capacity, affiliation_org, affiliation_title, profile_url, expertise_status, created_at"
+        )
+        .eq("capacity", "org");
+      if (error) return { claims: [] };
+      const caseIds = [...new Set((solveRows || []).map((s) => s.case_id))];
+      const userIds = [...new Set((solveRows || []).map((s) => s.user_id))];
+      const casesById = new Map();
+      if (caseIds.length) {
+        const { data: caseRows } = await supabase
+          .from("cases")
+          .select("id, topic, domain")
+          .in("id", caseIds);
+        for (const row of caseRows || []) casesById.set(row.id, row);
+      }
+      const profilesById = new Map();
+      if (userIds.length) {
+        const { data: profiles } = await supabase
+          .from("profiles")
+          .select("id, organization, title, public_profile_url, expertise_domain")
+          .in("id", userIds);
+        for (const row of profiles || []) profilesById.set(row.id, row);
+      }
+      const verifications = await loadVerifications(userIds);
+      return {
+        claims: groupExpertiseClaims({
+          solves: solveRows || [],
+          casesById,
+          profilesById,
+          emailsById: new Map(),
+          verifications,
+        }),
+      };
+    },
+
+    async setExpertiseVerification(
+      actorId,
+      { userId, organization, desk, status, reason } = {}
+    ) {
+      const next = String(status || "").toLowerCase();
+      if (next !== XP_CONFIRMED && next !== XP_REJECTED) {
+        return { error: "status must be confirmed or rejected", status: 400 };
+      }
+      const org = String(organization || "").trim();
+      if (!userId || !org) {
+        return { error: "userId and organization required", status: 400 };
+      }
+      const deskId = canonicalDomain(desk) || "";
+      const row = {
+        user_id: userId,
+        organization: org,
+        desk: deskId,
+        status: next,
+        reason: reason || null,
+        actor_id: actorId,
+        updated_at: new Date().toISOString(),
+      };
+      const { error } = await supabase
+        .from("expertise_verifications")
+        .upsert(row, { onConflict: "user_id,organization,desk" });
+      if (error) return { error: error.message, status: 400 };
+      const { data: userCases } = await supabase
+        .from("cases")
+        .select("id, domain");
+      const matchingIds = (userCases || [])
+        .filter((c) => (canonicalDomain(c.domain) || "") === deskId)
+        .map((c) => c.id);
+      if (matchingIds.length) {
+        const { data: orgSolves } = await supabase
+          .from("solves")
+          .select("id, affiliation_org, case_id")
+          .eq("user_id", userId)
+          .eq("capacity", "org")
+          .in("case_id", matchingIds);
+        const ids = (orgSolves || [])
+          .filter((s) => orgSlug(s.affiliation_org) === orgSlug(org))
+          .map((s) => s.id);
+        if (ids.length) {
+          await supabase
+            .from("solves")
+            .update({ expertise_status: next })
+            .in("id", ids);
+        }
+      }
+      return { verification: row };
     },
 
     async getIngestionStatus() {
@@ -656,6 +939,25 @@ function createSupabaseStore() {
 
     async runScrapePipeline() {
       return runScrapeJob(ingestionAdapter());
+    },
+
+    async promoteResearchSignal(userId, signal = {}) {
+      return promoteSignal(
+        {
+          title: signal.title,
+          body: signal.body || "",
+          permalink: signal.permalink,
+          subreddit: signal.subreddit,
+          source:
+            signal.source === "reddit"
+              ? "reddit"
+              : signal.source === "hackernews"
+                ? "hackernews"
+                : "ingest",
+        },
+        ingestionAdapter(),
+        { actorId: userId }
+      );
     },
 
     async adminListModeration(userId = null) {
@@ -670,6 +972,9 @@ function createSupabaseStore() {
     async adminPublish(caseId, actorId, reason = null) {
       const c = await this.getCase(caseId);
       if (!c) return { error: "Case not found", status: 404 };
+      if (caseNeedsDesk(c)) {
+        return { error: "Assign a desk before publishing", status: 400 };
+      }
       await supabase
         .from("cases")
         .update({
@@ -751,10 +1056,21 @@ function createSupabaseStore() {
       if (picked.error) return picked;
       const c = await this.getCase(caseId);
       if (!c) return { error: "Case not found", status: 404 };
-      const { error } = await supabase
+      let { error } = await supabase
         .from("cases")
         .update(picked.patch)
         .eq("id", caseId);
+      if (error && /domain_secondary|discipline|desk_classified_at/i.test(error.message)) {
+        const fallback = { ...picked.patch };
+        delete fallback.domain_secondary;
+        delete fallback.discipline;
+        delete fallback.desk_classified_at;
+        const retry = await supabase
+          .from("cases")
+          .update(fallback)
+          .eq("id", caseId);
+        error = retry.error;
+      }
       if (error) throw error;
       await logEvent({
         caseId,

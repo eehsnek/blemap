@@ -8,9 +8,22 @@ import {
 } from "../lib/aggregateMetrics.js";
 import { applyCaseFilters } from "../lib/caseFilters.js";
 import { logMemoryCaseEvent } from "../lib/caseEvents.js";
+import { caseNeedsDesk, decoratePrecase } from "../lib/adminCases.js";
 import { CONFIRMATIONS_REQUIRED, enrichCase } from "../lib/caseMetrics.js";
+import {
+  orgSlug,
+  stampOpinionExpertise,
+  verificationKey,
+  XP_CONFIRMED,
+  XP_REJECTED,
+} from "../lib/expertise.js";
+import { groupExpertiseClaims } from "../lib/expertiseQueue.js";
+import { buildUserProfile } from "../lib/userProfile.js";
 import { createMemoryIngestionAdapter } from "../ingestion/adapters/memoryAdapter.js";
+import { promotePrecase, rejectPrecase } from "../ingestion/precaseActions.js";
 import { runScrapeJob } from "../ingestion/runScrapeJob.js";
+import { promoteSignal } from "../ingestion/promoteSignal.js";
+import { canonicalDomain } from "../../shared/taxonomy.js";
 
 function seedCases() {
   const base = [
@@ -21,8 +34,10 @@ function seedCases() {
       pain_count: 12,
       solve_count: 5,
       lifecycle_state: "orange",
-      domain: "law",
-      category: "law",
+      domain: "housing",
+      domain_secondary: "law",
+      discipline: "tenancy",
+      category: "housing",
       subreddits: ["r/legaladvice"],
     },
     {
@@ -32,8 +47,9 @@ function seedCases() {
       pain_count: 8,
       solve_count: 3,
       lifecycle_state: "grey",
-      domain: "general",
-      category: "community",
+      domain: "work",
+      discipline: "workplace",
+      category: "work",
       subreddits: ["r/mildlyinfuriating"],
     },
     {
@@ -54,8 +70,9 @@ function seedCases() {
       pain_count: 1,
       solve_count: 0,
       lifecycle_state: "grey",
-      domain: "general",
-      category: "community",
+      domain: "civic",
+      discipline: "local",
+      category: "civic",
       subreddits: [],
     },
   ];
@@ -74,7 +91,7 @@ function seedCases() {
     flagged_at: null,
     flagged_by: null,
     raw_input: c.summary,
-    cta_text: "Claim and propose a solution path.",
+    cta_text: "Watch this cluster or add an expert opinion.",
     created_at: new Date().toISOString(),
   }));
 }
@@ -84,6 +101,9 @@ export function createMemoryStore() {
   const painVotes = new Map();
   const confirmations = new Map();
   const solves = [];
+  const watches = new Set();
+  const expertProfiles = new Map();
+  const verifications = new Map();
   const drafts = new Map();
   const precase = [];
   const scrapeRuns = [];
@@ -150,8 +170,10 @@ export function createMemoryStore() {
           user_confirmed: userId
             ? confirmations.has(`${c.id}:${userId}`)
             : false,
+          user_watched: userId ? watches.has(`${c.id}:${userId}`) : false,
+          watch_count: [...watches].filter((k) => k.startsWith(`${c.id}:`)).length,
         },
-        { solves: caseSolves, maxPain: maxPain() }
+        { solves: caseSolves, maxPain: maxPain(), verifications }
       );
     });
 
@@ -188,9 +210,39 @@ export function createMemoryStore() {
             ? confirmations.has(`${id}:${userId}`)
             : false,
           user_pained: userId ? painVotes.has(`${id}:${userId}`) : false,
+          user_watched: userId ? watches.has(`${id}:${userId}`) : false,
+          watch_count: [...watches].filter((k) => k.startsWith(`${id}:`)).length,
         },
-        { solves: caseSolves, maxPain: maxPain() }
+        { solves: caseSolves, maxPain: maxPain(), verifications }
       );
+    },
+
+    async getUserProfile(userId, account = {}) {
+      const cases = await listEnriched(userId, {});
+      const confirmationIds = [...confirmations.keys()]
+        .filter((key) => key.endsWith(`:${userId}`))
+        .map((key) => key.slice(0, key.length - userId.length - 1));
+      const expert = expertProfiles.get(userId) || {};
+      return buildUserProfile({
+        account: {
+          id: userId,
+          ...account,
+          ...expert,
+          verification: verifications.get(
+            verificationKey(
+              userId,
+              expert.organization || account.organization,
+              expert.expertise_domain || account.expertise_domain
+            )
+          ),
+        },
+        cases,
+        confirmationIds,
+        solves: solves.filter((s) => s.user_id === userId),
+        watchedIds: [...watches]
+          .filter((k) => k.endsWith(`:${userId}`))
+          .map((k) => k.slice(0, k.length - userId.length - 1)),
+      });
     },
 
     async getRelatedCases(id, { limit = 5 } = {}) {
@@ -293,8 +345,10 @@ export function createMemoryStore() {
         permalinks: [],
         status: "pending",
         confirmation_count: 0,
-        domain: s.domain || "general",
-        category: s.category || "community",
+        domain: s.domain || "civic",
+        domain_secondary: s.domain_secondary || null,
+        discipline: s.discipline || null,
+        category: s.category || s.domain || "civic",
         raw_input: draft.raw_input,
         source: "user",
         cta_text: s.cta_text,
@@ -412,40 +466,102 @@ export function createMemoryStore() {
       return { state: "claimed", case: enrichCase(c, { maxPain: maxPain() }) };
     },
 
-    async addSolve(caseId, userId, solveText) {
+    async toggleWatch(caseId, userId) {
+      const c = findCase(caseId);
+      if (!c) return { error: "Case not found", status: 404 };
+      const key = `${caseId}:${userId}`;
+      if (watches.has(key)) {
+        watches.delete(key);
+        logEvent({ caseId, eventType: "unwatched", actorId: userId });
+        return { state: "unwatched", watch_count: [...watches].filter((k) => k.startsWith(`${caseId}:`)).length };
+      }
+      watches.add(key);
+      logEvent({ caseId, eventType: "watched", actorId: userId });
+      return { state: "watched", watch_count: [...watches].filter((k) => k.startsWith(`${caseId}:`)).length };
+    },
+
+    async updateExpertProfile(userId, patch = {}) {
+      const prev = expertProfiles.get(userId) || {};
+      const next = {
+        ...prev,
+        organization: patch.organization ?? prev.organization ?? null,
+        title: patch.title ?? prev.title ?? null,
+        years_experience:
+          patch.years_experience ?? prev.years_experience ?? null,
+        expertise_domain: patch.expertise_domain ?? prev.expertise_domain ?? null,
+        public_profile_url:
+          patch.public_profile_url ?? prev.public_profile_url ?? null,
+      };
+      expertProfiles.set(userId, next);
+      return next;
+    },
+
+    async addSolve(caseId, userId, solveText, extras = {}) {
       const c = findCase(caseId);
       if (!c) return { error: "Case not found", status: 404 };
       const enriched = enrichCase(c, {
         solves: solves.filter((s) => s.case_id === caseId),
         maxPain: maxPain(),
+        verifications,
       });
       const analysis = await analyzeSolve(solveText, enriched);
       if (solveAiEnforced() && !analysis.isRelevant) {
         return {
-          error: analysis.rejectionMessage || "Solution not relevant to this case",
+          error: analysis.rejectionMessage || "Opinion does not address this case",
           status: 422,
           analysis,
         };
       }
+      const profile = expertProfiles.get(userId) || {};
+      const desk = canonicalDomain(c.domain) || "";
+      const expertise_status =
+        extras.expertise_status ||
+        stampOpinionExpertise(
+          {
+            affiliation_org: extras.affiliation_org,
+            profile_url: extras.profile_url || profile.public_profile_url,
+          },
+          {
+            email: extras.email,
+            organization: extras.affiliation_org || profile.organization,
+            public_profile_url:
+              extras.profile_url || profile.public_profile_url,
+            verification: verifications.get(
+              verificationKey(
+                userId,
+                extras.affiliation_org || profile.organization,
+                desk
+              )
+            ),
+          }
+        );
       const solve = {
         id: randomUUID(),
         case_id: caseId,
         user_id: userId,
         solve_text: solveText,
         accepted: false,
+        stance: extras.stance || "context",
+        affiliation_title: extras.affiliation_title || null,
+        affiliation_org: extras.affiliation_org || null,
+        years_experience: extras.years_experience ?? null,
+        profile_url: extras.profile_url || null,
+        capacity: extras.capacity === "org" ? "org" : "personal",
+        expertise_status,
+        created_at: new Date().toISOString(),
       };
       solves.push(solve);
       c.solve_count += 1;
       logEvent({
         caseId: caseId,
-        eventType: "solve_added",
+        eventType: "opinion_added",
         actorId: userId,
-        metadata: { solve_id: solve.id },
+        metadata: { solve_id: solve.id, stance: solve.stance },
       });
       return {
         solve,
         analysis,
-        case: enrichCase(c, { solves, maxPain: maxPain() }),
+        case: enrichCase(c, { solves, maxPain: maxPain(), verifications }),
       };
     },
 
@@ -577,8 +693,75 @@ export function createMemoryStore() {
     },
 
     async getPrecaseFeed() {
-      const inserted = await ingestionAdapter().listPrecaseFeed(10);
+      const inserted = decoratePrecase(
+        await ingestionAdapter().listPrecaseFeed(40)
+      );
       return { inserted };
+    },
+
+    async adminRejectPrecase(permalink, _actorId, reason) {
+      return rejectPrecase(ingestionAdapter(), permalink, reason);
+    },
+
+    async adminPromotePrecase(permalink, actorId, patch = {}) {
+      return promotePrecase(ingestionAdapter(), permalink, {
+        domain: patch.domain,
+        discipline: patch.discipline,
+        actorId,
+      });
+    },
+
+    async getVerification(userId, organization, desk) {
+      return (
+        verifications.get(verificationKey(userId, organization, desk)) || null
+      );
+    },
+
+    async listExpertiseQueue() {
+      const casesById = new Map(cases.map((c) => [c.id, c]));
+      const profilesById = expertProfiles;
+      return {
+        claims: groupExpertiseClaims({
+          solves,
+          casesById,
+          profilesById,
+          emailsById: new Map(),
+          verifications,
+        }),
+      };
+    },
+
+    async setExpertiseVerification(
+      actorId,
+      { userId, organization, desk, status, reason } = {}
+    ) {
+      const next = String(status || "").toLowerCase();
+      if (next !== XP_CONFIRMED && next !== XP_REJECTED) {
+        return { error: "status must be confirmed or rejected", status: 400 };
+      }
+      if (!userId || !String(organization || "").trim()) {
+        return { error: "userId and organization required", status: 400 };
+      }
+      const deskId = canonicalDomain(desk) || "";
+      const key = verificationKey(userId, organization, deskId);
+      const row = {
+        user_id: userId,
+        organization: String(organization).trim(),
+        desk: deskId,
+        status: next,
+        reason: reason || null,
+        actor_id: actorId,
+        updated_at: new Date().toISOString(),
+      };
+      verifications.set(key, row);
+      for (const s of solves) {
+        if (String(s.user_id) !== String(userId)) continue;
+        if (orgSlug(s.affiliation_org) !== orgSlug(organization)) continue;
+        const c = findCase(s.case_id);
+        if ((canonicalDomain(c?.domain) || "") !== deskId) continue;
+        s.expertise_status = next;
+      }
+      return { verification: row };
     },
 
     async getIngestionStatus() {
@@ -590,12 +773,32 @@ export function createMemoryStore() {
       return runScrapeJob(ingestionAdapter());
     },
 
+    async promoteResearchSignal(userId, signal = {}) {
+      return promoteSignal(
+        {
+          title: signal.title,
+          body: signal.body || "",
+          permalink: signal.permalink,
+          subreddit: signal.subreddit,
+          source:
+            signal.source === "reddit"
+              ? "reddit"
+              : signal.source === "hackernews"
+                ? "hackernews"
+                : "ingest",
+        },
+        ingestionAdapter(),
+        { actorId: userId }
+      );
+    },
+
     async adminListModeration() {
       return [...cases]
         .map((c) =>
           enrichCase(c, {
             solves: solves.filter((s) => s.case_id === c.id),
             maxPain: maxPain(),
+            verifications,
           })
         )
         .sort(
@@ -608,6 +811,9 @@ export function createMemoryStore() {
     async adminPublish(caseId, actorId, reason = null) {
       const c = findCase(caseId);
       if (!c) return { error: "Case not found", status: 404 };
+      if (caseNeedsDesk(c)) {
+        return { error: "Assign a desk before publishing", status: 400 };
+      }
       c.status = "published";
       c.confirmation_count = Math.max(
         c.confirmation_count ?? 0,

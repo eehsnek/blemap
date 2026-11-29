@@ -39,7 +39,3 @@ export async function requireCronOrAdmin(req, res, next) {
 export function requireCronOrUser(req, res, next) {
   return requireCronOrAdmin(req, res, next);
 }
-
-export function isProdLikeEnv(env = process.env) {
-  return env.NODE_ENV === "production" || env.VERCEL === "1";
-}

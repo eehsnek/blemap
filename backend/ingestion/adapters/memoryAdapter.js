@@ -66,6 +66,7 @@ export function createMemoryIngestionAdapter(ctx) {
         logMemoryCaseEvent(ctx.eventCtx, {
           caseId: created.id,
           eventType: "submitted",
+          actorId: row.actor_id || row.submitted_by || null,
           source: row.source ?? "scrape",
           metadata: { topic: created.topic, status: created.status },
         });

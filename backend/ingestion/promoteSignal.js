@@ -30,8 +30,9 @@ function signalUrl(permalink) {
  * @param {import('./adapters/types.js').IngestionAdapter} adapter
  * @returns {Promise<PromoteResult>}
  */
-export async function promoteSignal(signal, adapter) {
+export async function promoteSignal(signal, adapter, opts = {}) {
   const { title, body = "", permalink, subreddit, source = "reddit" } = signal;
+  const actorId = opts.actorId || null;
   if (!permalink) {
     return { status: "skipped", reason: "missing_permalink" };
   }
@@ -133,11 +134,15 @@ export async function promoteSignal(signal, adapter) {
     permalinks: url ? [url] : [],
     status,
     confirmation_count,
-    domain: s.domain || "general",
-    category: s.category || "community",
+    domain: s.domain || "civic",
+    domain_secondary: s.domain_secondary || null,
+    discipline: s.discipline || null,
+    category: s.category || s.domain || "civic",
     raw_input: text,
     source,
     cta_text: s.cta_text,
+    submitted_by: actorId,
+    actor_id: actorId,
     ...(embedding ? { embedding } : {}),
   };
 

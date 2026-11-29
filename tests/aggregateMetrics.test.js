@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildMetricsSummary, buildActivityFeed } from "../backend/lib/aggregateMetrics.js";
+import {
+  buildMetricsSummary,
+  buildActivityFeed,
+  digestActivity,
+  relativeTime,
+} from "../backend/lib/aggregateMetrics.js";
 import { createMemoryStore } from "../backend/store/memoryStore.js";
 
 test("buildMetricsSummary rolls up lifecycle and domain", () => {
@@ -38,4 +43,19 @@ test("buildActivityFeed merges and sorts items", () => {
   });
   assert.equal(items[0].type, "scrape");
   assert.equal(items.length, 3);
+});
+
+test("digestActivity groups repeated events for the same case", () => {
+  const items = digestActivity([
+    { type: "event", event_type: "solve_added", case_id: "a", topic: "Deposit", created_at: "2026-01-01T00:00:00Z" },
+    { type: "event", event_type: "solve_added", case_id: "a", topic: "Deposit", created_at: "2026-01-01T00:02:00Z" },
+    { type: "event", event_type: "solve_added", case_id: "a", topic: "Deposit", created_at: "2026-01-01T00:04:00Z" },
+  ]);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].count, 3);
+});
+
+test("relativeTime uses compact units", () => {
+  const now = Date.parse("2026-01-01T01:00:00Z");
+  assert.equal(relativeTime("2026-01-01T00:50:00Z", now), "10m ago");
 });

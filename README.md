@@ -187,7 +187,7 @@ Copy `.env.example` to `.env`:
 ### Automation (AI + Reddit)
 
 1. Set `GEMINI_API_KEY` in `.env` (heuristic fallback works locally without it; production scrape returns 503 without it).
-2. Set `CRON_SECRET` for HTTP scrape (`POST /api/scrape/run`). Local `npm run scrape` calls the pipeline directly (no HTTP). Prospector scrape requires sign-in or `CRON_SECRET`.
+2. Set `CRON_SECRET` for HTTP firehose scrape (`POST /api/scrape/run`). Local `npm run scrape` calls the pipeline directly. Community users search via **Prospector → Search** (`POST /api/research/search`); batch ingest is Archive Steward / cron only.
 3. **Local:** `npm run dev` in one terminal, `npm run scrape` in another.
 4. **Vercel:** set `CRON_SECRET`, `GEMINI_API_KEY`, and Supabase keys. Cron runs every 6h (`vercel.json`). Run [`database/migrations/004_precase_automation.sql`](database/migrations/004_precase_automation.sql) in Supabase for precase status + scrape logs.
 5. Check last run: `GET /api/ingestion/status`
@@ -208,9 +208,9 @@ Copy `.env.example` to `.env`:
 
 Matrix and Prospector poll every 60s; Supabase Realtime pushes updates when `store=supabase`.
 
-**Scrape without Reddit** — By default, ingest uses **Hacker News** (Ask + New stories, no API key). Prospector → **Run ingest scrape**, or `npm run scrape`.
+**Community research** — Prospector → type a problem → **Search** (Hacker News + Reddit). Reddit’s public JSON is often blocked from servers; search falls back to the PullPush archive. **Firehose ingest** (latest HN, not a query) is Archive Steward → Scraping, or `npm run scrape`.
 
-**Reddit (optional)** — If you add `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET`, Reddit is included automatically. For a **script** app, also set `REDDIT_USERNAME` and `REDDIT_PASSWORD`. Override sources with `SCRAPE_SOURCES=hackernews` or `SCRAPE_SOURCES=hackernews,reddit`.
+**Reddit (optional)** — If you add `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET`, Reddit OAuth is tried first for search and firehose. For a **script** app, also set `REDDIT_USERNAME` and `REDDIT_PASSWORD`. Override firehose sources with `SCRAPE_SOURCES=hackernews` or `SCRAPE_SOURCES=hackernews,reddit`.
 
 ### Sign-up & auth
 

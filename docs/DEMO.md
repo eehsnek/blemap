@@ -24,9 +24,9 @@ Open http://localhost:4000
 
 3. **Validation** — Home → pending case → **Validate** (repeat concept: 5 validations publish to matrix).
 
-4. **Prospector** — Prospector view → pick highest gap case → **Claim** → add solution → **Accept** as claimant.
+4. **Prospector** — Pick a **desk** (Law, Housing, Finance…) → search a specific problem → **Watch** or **Pursue**. Add a named **expert opinion** (role + org required). Amateur solves no longer close the gap.
 
-5. **Scrape** — Prospector → **Run ingest scrape** → new cases from Hacker News land as **pending** (default) until community validation; set `SCRAPE_PUBLISH_MODE=auto` only for demos that need immediate matrix publish.
+5. **Steward ingest** — Archive Steward desk → Scraping → **Run ingest scrape** (latest HN firehose, not a user query). New rows land as **pending** until community validation.
 
 ## Talking points
 
