@@ -23,6 +23,8 @@ access token statement:
 
 `}`
 
+other option: go to "DevTools" -> "Application" -> "Local Storage" at the left side to find the `access_token`
+
 # BleMap
 
 > *Find the fires nobody is putting out.*
