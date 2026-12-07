@@ -23,7 +23,7 @@ access token statement:
 
 `}`
 
-other option: go to "DevTools" -> "Application" -> "Local Storage" at the left side to find the `access_token`
+other option: go to "DevTools" -> "Application" -> "Local Storage" at the left side to find the `access_token` at the "Value"
 
 # BleMap
 
