@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BleMap | Admin Dashboard</title>
+  <link rel="stylesheet" href="../../css/style.css">
+</head>
+<body>
+  <header class="admin-header">
+    <div>
+      <h1>BleMap Admin</h1>
+      <p>Submission Review</p>
+    </div>
+
+    <button id="admin-signout-btn" type="button">
+      Sign out
+    </button>
+  </header>
+
+  <main class="admin-dashboard">
+    <section>
+      <div class="admin-section-heading">
+        <h2>Pending submissions</h2>
+        <button id="refresh-btn" type="button">Refresh</button>
+      </div>
+
+      <!-- below the existing Pending submissions section -->
+      <section style="margin-top: 3rem;">
+        <div class="admin-section-heading">
+          <h2>Case Moderation</h2>
+          <button id="refresh-cases-btn" type="button">Refresh Cases</button>
+        </div>
+
+        <div id="case-list">
+          <p>Loading cases...</p>
+        </div>
+      </section>
+
+      <p id="admin-message" role="status" aria-live="polite"></p>
+
+      <div id="submission-list">
+        <p>Loading submissions...</p>
+      </div>
+    </section>
+    <section style="margin-top: 3rem;">
+      <div class="admin-section-heading">
+        <h2>Reported Content</h2>
+        <button id="refresh-reports-btn" type="button">Refresh Reports</button>
+      </div>
+
+      <div id="report-list">
+        <p>Loading reports...</p>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="../../js/admin/admin.js"></script>
+</body>
+</html>

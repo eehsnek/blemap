@@ -1,4 +1,4 @@
-import { supabase } from './supabase.js';
+import { supabase } from '../supabase.js';
 
 let hasLoaded = false;
 
@@ -33,7 +33,7 @@ document.getElementById('signout-btn').addEventListener('click', async () => {
     document.getElementById('message-box').textContent = "❌ " + error.message;
   } else {
     // ✅ Redirect back to login page
-    window.location.href = "/frontend/index.html";
+    window.location.href = "index.html";
   }
 });
 
@@ -265,7 +265,7 @@ async function loadCases() {
 
       card.addEventListener("click", () => {
         window.location.href =
-          `/frontend/caseDetail.html?id=${c.id}`;
+          `caseDetail.html?id=${c.id}`;
       });
 
       // --------------------------------

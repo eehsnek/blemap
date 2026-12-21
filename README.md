@@ -2,24 +2,23 @@
 
 > *Find the fires nobody is putting out.*
 
-BlemMap is a problem intelligence platform where real-world problems are scraped from the internet, validated and converged by AI, and displayed on a two-axis matrix — so that Prospectors can discover, claim, and solve them.
+BleMap ingests Hacker News stories, groups similar stories using text embeddings, and uses Gemini to draft titles and summaries for multi-story cases.
 
 ---
 
 ## The Problem BlemMap Solves
 
-Great solutions start with real problems. But finding validated, structured problems is hard — Reddit is noisy, feedback tools are private, and most developers still rely on intuition. BlemMap fixes this by turning scattered human frustration into structured, discoverable intelligence.
+Great solutions start with real problems. BleMap currently ingests Hacker News stories, stores them as precases, groups similar stories using text embeddings, and uses AI to label multi-story cases.
 
 ---
 
 ## How It Works
 
 ```
-Reddit API scrapes real complaints
-→ AI validates and converges similar problems
-→ Problems appear on a two-axis matrix
-→ Prospectors discover, claim, and solve them
-→ Solutions are posted back to the platform
+An ingestion endpoint fetches the top 10 Hacker News stories
+→ Stories are stored in Supabase and embedded by a local Python service
+→ Similar stories are grouped by embedding similarity
+→ Gemini drafts a title and summary for multi-story groups
 ```
 
 ---
@@ -46,9 +45,9 @@ Each dot is sized by pain score and colored by status — Amber for unclaimed, G
 | Database | Supabase (PostgreSQL) |
 | Auth | Supabase Auth |
 | Real-time | Supabase Realtime |
-| AI | Gemini API |
-| Scraping | Reddit API + Snoowrap |
-| Scheduling | Vercel Cron Jobs |
+| Case labeling | Gemini 2.5 Flash (cluster titles and summaries) |
+| Embeddings | Python, FastAPI, Sentence Transformers |
+| Data ingestion | Hacker News Firebase API |
 | Deployment | Vercel |
 
 ---
@@ -164,7 +163,7 @@ The frontend is plain HTML and JavaScript. From the `blemap` directory, use a th
 python -m http.server 5500 --directory frontend
 ```
 
-Open `http://localhost:5500/input.html` in a browser. The frontend sends requests to the backend on port `4000`, so the backend and embedding server must both be running first.
+Open `http://localhost:5500/pages/index.html` in a browser. The frontend sends requests to the backend on port `4000`, so the backend and embedding server must both be running first.
 
 ### 6. Set up Supabase
 
@@ -178,7 +177,7 @@ Check the repository files before running migrations because the schema is still
 
 ### How a submission is processed
 
-1. A user enters free-form text in `frontend/input.js`.
+1. A user enters free-form text in `frontend/pages/input.html`, handled by `frontend/js/input.js`.
 2. The browser sends `{ "text": "..." }` to `POST /api/submit`.
 3. `backend/services/embeddingService.js` forwards the text to FastAPI.
 4. `embedding_service.py` converts the text into a numerical vector using MiniLM.
@@ -194,7 +193,7 @@ The original text and the embedding are different things: the original text is r
 | `ECONNREFUSED` for port `8000` | The Python embedding server is not running | Start Uvicorn in the backend services directory |
 | `Embedding service failed` | FastAPI returned an error or the model failed to load | Open `http://localhost:8000/docs` and inspect the Python terminal |
 | Backend exits on startup | Missing or invalid Supabase environment variables | Check `blemap/.env` and restart Node |
-| Browser reports a network or CORS error | Backend is stopped or the URL/port is wrong | Confirm `http://localhost:4000` and the URL in `frontend/input.js` |
+| Browser reports a network or CORS error | Backend is stopped or the URL/port is wrong | Confirm `http://localhost:4000` and the URL in `frontend/js/input.js` |
 | Every submission becomes a new case | No stored embeddings, invalid embeddings, or similarity below `0.75` | Check the precase data and backend similarity logs |
 | PowerShell refuses activation | Script execution policy blocks the virtual environment | Run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned` in that terminal |
 
@@ -220,15 +219,15 @@ blemmap/
 ├── frontend/         # HTML, CSS, JavaScript UI
 ├── backend/
 │   ├── routes/       # Express route definitions
-│   ├── controllers/  # Business logic per route
-│   ├── models/       # Data structures and constants
-│   └── middleware/   # Auth and error handling
-├── ai/               # Gemini API — validator, convergence, scorer
-├── scraper/          # Reddit scraper and scheduler
-├── config/           # Supabase, Gemini, Reddit credentials
-├── tests/            # Unit, integration, and E2E tests
-└── docs/             # Documentation and wireframes
+│   ├── services/     # Ingestion, embeddings, clustering, Gemini
+│   ├── repositories/ # Database access
+│   └── tests/        # Backend tests
+├── database/         # Supabase clients and database access
+├── plan/             # Project plans
+└── src/              # Supporting application code
 ```
+
+`snoowrap` is present in the dependency list, but the current backend does not use it to ingest Reddit content.
 
 ---
 
@@ -240,7 +239,7 @@ BlemMap follows a **plan-driven iterative approach** — designing thoroughly be
 |---|---|
 | 1 | Core CRUD — submit, store, display cases |
 | 2 | AI validation and convergence layer |
-| 3 | Reddit scraping pipeline |
+| 3 | External-source ingestion and embedding pipeline |
 | 4 | Matrix UI and gap scoring |
 | 5 | Solutions layer |
 | 6 | PWA deployment on Vercel |

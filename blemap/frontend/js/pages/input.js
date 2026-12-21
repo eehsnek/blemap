@@ -1,4 +1,4 @@
-import { supabase } from "./supabase.js";
+import { supabase } from "../supabase.js";
 
 const input = document.getElementById("post-input");
 const button = document.getElementById("submit-post");

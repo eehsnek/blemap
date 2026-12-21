@@ -99,7 +99,7 @@ function renderBubble(c, matrix, maxSolve = 1, maxPain = 1) {
     bubble.title = `${c.topic} · Pain: ${pain} · Solve: ${solve}`
 
     bubble.onclick = () => {
-        window.location.href = `http://localhost:3000/frontend/caseDetail?id=${c.id}`;
+        window.location.href = `caseDetail.html?id=${c.id}`;
     };
 
     return bubble

@@ -4,10 +4,10 @@ export async function getAllCases() {
   const { data, error } = await supabaseAdmin
     .from("cases")
     .select("*")
-    .not("embedding", "is", null);
+    .not("embedding", "is", null)
+    .neq("moderation_status", "removed");     // ← added
 
   if (error) throw error;
-  
   return data;
 }
 
@@ -29,8 +29,9 @@ export async function getCaseById(id) {
     .from("cases")
     .select("*")
     .eq("id", id)
+    .neq("moderation_status", "removed")      // ← added
     .single();
- 
+
   if (error) throw error;
   return data;
 }
@@ -354,10 +355,10 @@ export async function getCasesClaimedByUser(userId) {
   const { data, error } = await supabaseAdmin
     .from("cases")
     .select("id, topic")
-    .eq("claimed_by", userId);
+    .eq("claimed_by", userId)
+    .neq("moderation_status", "removed");     // ← added
 
   if (error) throw error;
-
   return data ?? [];
 }
 
@@ -386,10 +387,10 @@ export async function getUserPains(userId) {
 export async function getAllCaseTopics() {
   const { data, error } = await supabaseAdmin
     .from("cases")
-    .select("id, topic");
+    .select("id, topic")
+    .neq("moderation_status", "removed");     // ← added
 
   if (error) throw error;
-
   return data ?? [];
 }
 
@@ -405,4 +406,45 @@ export async function getUserProfile(userId) {
   }
 
   return data;
+}
+
+/** Admin-only: fetch a case by id regardless of moderation status. */
+export async function getCaseByIdAdmin(id) {
+  const { data, error } = await supabaseAdmin
+    .from("cases")
+    .select("*")
+    .eq("id", id)
+    .single();
+
+  if (error) throw error;
+  return data;
+}
+
+/** Update the moderation state and audit fields. */
+export async function updateCaseModeration(id, status, actorId, reason) {
+  const { data, error } = await supabaseAdmin
+    .from("cases")
+    .update({
+      moderation_status: status,
+      moderated_by: actorId,
+      moderated_at: new Date().toISOString(),
+      moderation_reason: reason || null,
+    })
+    .eq("id", id)
+    .select("id, moderation_status, moderated_by, moderated_at, moderation_reason")
+    .single();
+
+  if (error) throw error;
+  return data;
+}
+
+/** Admin-only: fetch all cases without filtering by moderation status */
+export async function getAllCasesAdmin() {
+  const { data, error } = await supabaseAdmin
+    .from("cases")
+    .select("id, topic, moderation_status, moderated_at")
+    .order("id", { ascending: false });
+
+  if (error) throw error;
+  return data ?? [];
 }

@@ -1,4 +1,4 @@
-import { supabase } from './supabase.js';
+import { supabase } from '../supabase.js';
 
 const signinBtn = document.getElementById('signin-btn');
 const goRegisterBtn = document.getElementById('goRegisterBtn');
@@ -22,13 +22,13 @@ if (signinBtn) {
       messageBox.textContent = "❌ " + error.message;
     } else {
       messageBox.textContent = "✅ Login successful!";
-      window.location.href = "/frontend/home.html";
+      window.location.href = "home.html";
     }
   });
 
   if (goRegisterBtn) {
     goRegisterBtn.addEventListener('click', () => {
-      window.location.href = "/frontend/register.html";
+      window.location.href = "index.html#register";
     });
   }
 }

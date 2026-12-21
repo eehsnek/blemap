@@ -5,15 +5,18 @@
   Core Value Proposition: Not sure what problem to look for? Find it at BleMap!
 
 2. System Architecture
-  Layers: Scraping, Pre-AI Database, Artificial Intelligence, Post-AI Database, UI
+  Current Layers: Hacker News ingestion, Supabase precases, text embeddings and clustering, Gemini case labeling, UI
   Request-Response Flow Diagram:
     App to User: Display the problems or solutions
     User to App: Validate, confirm, search for problems or solutions
 
-3. Tech Stack Justification
-  Reddit API, Gemini API, and Snoowrap (A fully-featured JavaScript wrapper for the Reddit API)
+3. Current Integrations
+  - External data: the backend fetches the top 10 Hacker News stories through the Hacker News Firebase API and stores their titles and URLs as precases in Supabase.
+  - Embeddings and clustering: a local Python/FastAPI service uses Sentence Transformers to generate embeddings; the backend groups similar precases by cosine similarity.
+  - Gemini: the Google Generative AI SDK calls Gemini 2.5 Flash to draft a title and one-sentence summary for clusters containing multiple precases. It does not currently validate submissions, classify categories, score pain or gaps, or generate calls to action.
+  - Reddit: Snoowrap is listed as an npm dependency, but the current backend does not import or use it, and no Reddit ingestion flow is implemented.
 
-4. Functional Requirements
+4. Target Functional Requirements (planned behavior; not a description of current implementation)
   FOR SURE:
     a. User Management
       - Register with Email & Password

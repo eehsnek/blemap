@@ -27,13 +27,13 @@ if (signupBtn) {
       messageBox.textContent = "❌ " + error.message;
     } else {
       messageBox.textContent = "✅ Registration successful!";
-      window.location.href = "/frontend/login.html";
+      window.location.href = "index.html#login";
     }
   });
 
   if (goLogInBtn) {
     goLogInBtn.addEventListener('click', () => {
-      window.location.href = "/frontend/index.html";
+      window.location.href = "index.html#login";
     });
   }
 }

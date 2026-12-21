@@ -41,65 +41,51 @@ function parseEmbedding(raw) {
 }
 
 export async function findNearestCase(queryEmbedding) {
-  try {
-    const cases = await getAllCases();
+  const cases = await getAllCases();
 
-    if (!cases || cases.length === 0) {
-      return {
-        case: null,
-        precase: null,
-        similarity: 0
-      };
-    }
-
-    let bestCase = null;
-    let bestSimilarity = -1;
-
-    for (const existingCase of cases) {
-      const emb = parseEmbedding(existingCase.embedding);
-
-      if (!emb) continue;
-
-      const similarity = cosineSimilarity(
-        queryEmbedding,
-        emb
-      );
-
-      if (similarity > bestSimilarity) {
-        bestSimilarity = similarity;
-        bestCase = existingCase;
-      }
-    }
-
-    if (
-      !bestCase ||
-      bestSimilarity < SIMILARITY_THRESHOLD
-    ) {
-      return {
-        case: null,
-        precase: null,
-        similarity: bestSimilarity
-      };
-    }
-
-    return {
-      case: bestCase,
-      precase: null,
-      similarity: bestSimilarity
-    };
-
-  } catch (err) {
-    console.error(
-      "Finding the nearest case failed:",
-      err
-    );
-
+  if (!cases || cases.length === 0) {
     return {
       case: null,
       precase: null,
       similarity: 0
     };
   }
+
+  let bestCase = null;
+  let bestSimilarity = -1;
+
+  for (const existingCase of cases) {
+    const emb = parseEmbedding(existingCase.embedding);
+
+    if (!emb) continue;
+
+    const similarity = cosineSimilarity(
+      queryEmbedding,
+      emb
+    );
+
+    if (similarity > bestSimilarity) {
+      bestSimilarity = similarity;
+      bestCase = existingCase;
+    }
+  }
+
+  if (
+    !bestCase ||
+    bestSimilarity < SIMILARITY_THRESHOLD
+  ) {
+    return {
+      case: null,
+      precase: null,
+      similarity: bestSimilarity
+    };
+  }
+
+  return {
+    case: bestCase,
+    precase: null,
+    similarity: bestSimilarity
+  };
 }
 
 export async function attachToExistingCase(caseId, submissionText) {
@@ -129,11 +115,14 @@ export async function createNewCase(rawText, embedding) {
 }
 
 export async function getCaseById(caseId) {
-  const caseData = await getCaseByIdRepository(caseId);
-
-  return {
-    ...caseData
-  };
+  try {
+    return await getCaseByIdRepository(caseId);
+  } catch (err) {
+    if (err.code === "PGRST116") {
+      throw new Error(`CASE_NOT_FOUND: Case ${caseId} not found`);
+    }
+    throw err;
+  }
 }
 
 export async function assignPrecaseToCase(precaseId) {

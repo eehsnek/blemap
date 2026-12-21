@@ -1,4 +1,4 @@
-import { supabase } from './supabase.js';
+import { supabase } from '../supabase.js';
 
 const { data: { user } } = await supabase.auth.getUser();
 
@@ -82,7 +82,20 @@ async function loadCaseDetails(caseId) {
             <button class="button button--secondary">Pain</button>
           </div>
         </div>
-
+        <div class="section-card">
+          <h2 class="section-heading">Report</h2>
+          <div class="button-row">
+            <select id="report-reason">
+              <option value="spam">Spam</option>
+              <option value="inappropriate">Inappropriate</option>
+              <option value="harassment">Harassment</option>
+              <option value="other">Other</option>
+            </select>
+            <button id="report-case-btn" class="button button--secondary">
+              Report this case
+            </button>
+          </div>
+        </div>
         <div class="section-card">
           <h2 class="section-heading">Solutions</h2>
           <ul class="solutions-list">
@@ -121,6 +134,9 @@ async function loadCaseDetails(caseId) {
       button.addEventListener("click", () => {
         unacceptSolution(button.dataset.solveId, caseId);
       });
+    });
+    document.getElementById("report-case-btn").addEventListener("click", () => {
+      reportCase(caseId);
     });
   } catch (err) {
     console.error("Error loading case details:", err);
@@ -219,5 +235,40 @@ async function unacceptSolution(solveId, caseId) {
   }
 
   await loadCaseDetails(caseId);
+}
+
+async function reportCase(caseId) {
+  const { data: { session } } = await supabase.auth.getSession();
+
+  if (!session) {
+    alert("You must be logged in to report a case.");
+    return;
+  }
+
+  const reasonEl = document.getElementById("report-reason");
+  const reason = reasonEl.value;
+
+  const res = await fetch("http://localhost:4000/api/reports", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${session.access_token}`
+    },
+    body: JSON.stringify({
+      target_type: "case",
+      target_id: caseId,
+      reason
+    })
+  });
+
+  const data = await res.json();
+
+  if (!res.ok) {
+    alert(data.error || "Could not submit report.");
+    return;
+  }
+
+  alert("Report submitted. An admin will review it.");
+  document.getElementById("report-case-btn").disabled = true;
 }
 

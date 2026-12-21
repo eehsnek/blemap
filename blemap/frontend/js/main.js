@@ -37,6 +37,6 @@ document.getElementById('signin-btn').addEventListener('click', async () => {
     document.getElementById('message-box').textContent = error.message;
   } else {
     // ✅ Redirect to home.html with absolute path
-    window.location.href = "/frontend/home.html";
+    window.location.href = "home.html";
   }
 });
